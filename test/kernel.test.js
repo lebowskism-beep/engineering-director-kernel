@@ -227,7 +227,7 @@ test('openai-compatible adapter: groq and nemotron are pure config', async () =>
     assert.equal(seen[0].body.model, 'openai/gpt-oss-120b');
     assert.equal(seen[0].auth, 'Bearer test-groq-key');
     assert.equal(seen[1].url, 'https://integrate.api.nvidia.com/v1/chat/completions');
-    assert.equal(seen[1].body.model, 'nvidia/nemotron-3.5-lightning');
+    assert.equal(seen[1].body.model, 'nvidia/nemotron-3.5-lightning-30b-a3b');
     assert.equal(seen[1].auth, 'Bearer test-nvidia-key');
   } finally { delete process.env.GROQ_API_KEY; delete process.env.NVIDIA_API_KEY; }
 });

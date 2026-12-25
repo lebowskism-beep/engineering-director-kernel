@@ -14,7 +14,24 @@ apply_patch find must match the file exactly once. Read files before patching. S
 export function parseAction(out) {
   if (out?.action?.tool) return out.action;
   const text = String(out?.text ?? '').replace(/^\s*```(?:json)?|```\s*$/g, '').trim();
-  try { const a = JSON.parse(text); return a?.tool ? a : null; } catch { return null; }
+  try { const a = JSON.parse(text); return a?.tool ? a : null; } catch { /* fall through */ }
+  // Reasoning models sometimes wrap the action in prose/think tags:
+  // extract the first balanced {...} object that parses with a tool.
+  for (let i = text.indexOf('{'); i >= 0; i = text.indexOf('{', i + 1)) {
+    let depth = 0, inStr = false, esc = false;
+    for (let j = i; j < text.length; j++) {
+      const c = text[j];
+      if (esc) { esc = false; continue; }
+      if (c === '\\') { esc = true; continue; }
+      if (c === '"') inStr = !inStr;
+      else if (!inStr && c === '{') depth++;
+      else if (!inStr && c === '}' && --depth === 0) {
+        try { const a = JSON.parse(text.slice(i, j + 1)); if (a?.tool) return a; } catch { /* keep scanning */ }
+        break;
+      }
+    }
+  }
+  return null;
 }
 
 export async function runTask(kernel, tools, adapters, { goal, dataClass = 'public', maxSteps = 8, taskId = null, timeoutMs = 60_000, review = false }) {

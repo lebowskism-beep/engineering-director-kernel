@@ -32,7 +32,7 @@ export const GROQ_GPT_OSS_120B = {
   limits: { rpm: 10, rpd: 100, tpm: 8_000, tpd: 200_000 },
 };
 export const NVIDIA_NEMOTRON = {
-  id: 'nvidia/nemotron-3.5-lightning', family: 'nemotron', free: true,
+  id: 'nvidia/nemotron-3.5-lightning-30b-a3b', family: 'nemotron', free: true,
   // NVIDIA trial terms: internal evaluation only — never sensitive data.
   dataClasses: ['public', 'private'], tools: true, structured: true,
   contextTokens: 131_072, dailyTokenLimit: null,
@@ -112,7 +112,7 @@ export class NemotronProvider extends OpenAICompatibleProvider {
   constructor(opts = {}) {
     super({ descriptor: NVIDIA_NEMOTRON, apiKeyEnv: 'NVIDIA_API_KEY',
       baseUrl: process.env.NVIDIA_BASE_URL ?? 'https://integrate.api.nvidia.com/v1',
-      model: process.env.NVIDIA_MODEL ?? 'nvidia/nemotron-3.5-lightning', ...opts });
+      model: process.env.NVIDIA_MODEL ?? 'nvidia/nemotron-3.5-lightning-30b-a3b', ...opts });
   }
 }
 // Gemini via Google's OpenAI-compatible endpoint. The base URL ends in

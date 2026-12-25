@@ -120,7 +120,7 @@ export class EventLog {
 const FLASH = 'google/gemini-3.8-flash';
 const LITE = 'google/gemini-3.5-flash-lite';
 const GROQ = 'groq/gpt-oss-120b';
-const NEMOTRON = 'nvidia/nemotron-3.5-lightning';
+const NEMOTRON = 'nvidia/nemotron-3.5-lightning-30b-a3b';
 export const ROUTING = {
   // Agentic/long-horizon coding, terminal debugging, architecture:
   // Gemini 3.8 Flash proven workhorse (Terminal-Bench/SWE-Bench), then
