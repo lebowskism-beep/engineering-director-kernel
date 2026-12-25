@@ -9,33 +9,35 @@ import { RateLimitError, TimeoutError, MalformedOutputError, KernelError } from 
 // The kernel tracks daily tokens + cooldown; RPM/TPM are not tracked
 // proactively (a 429 triggers cooldown + fallback). Where a provider caps
 // requests/day but not tokens/day, dailyTokenLimit is the *effective*
-// budget: RPD x ~2k tokens per typical step, so the daily gate and the
-// headroom score both respect the request cap approximately.
+// budget: RPD x ~2k tokens per typical step, so the daily quota gate
+// respects the request cap approximately.
 export const GEMINI_FLASH_LITE = {
   id: 'google/gemini-3.5-flash-lite', family: 'gemini', free: true,
   // Gemini free tier may train on submitted data: public/synthetic only,
   // never private or sensitive.
   dataClasses: ['public'], tools: true, structured: true,
-  contextTokens: 1_048_576, dailyTokenLimit: 1_000_000, quality: {},
+  contextTokens: 1_048_576, dailyTokenLimit: 1_000_000,
   limits: { rpm: 15, rpd: 500, tpm: 250_000, tpd: null },
 };
 export const GEMINI_FLASH = {
   id: 'google/gemini-3.8-flash', family: 'gemini', free: true,
   dataClasses: ['public'], tools: true, structured: true, // see privacy note above
-  contextTokens: 1_048_576, dailyTokenLimit: 40_000, quality: {}, // 20 RPD: scarce, preserve for hard steps
+  contextTokens: 1_048_576, dailyTokenLimit: 40_000, // 20 RPD: scarce, preserve for hard steps
   limits: { rpm: 5, rpd: 20, tpm: 250_000, tpd: null },
 };
 export const GROQ_GPT_OSS_120B = {
   id: 'groq/gpt-oss-120b', family: 'gpt-oss', free: true,
   dataClasses: ['public', 'private', 'sensitive'], tools: true, structured: true,
-  contextTokens: 131_072, dailyTokenLimit: 200_000, quality: {},
+  contextTokens: 131_072, dailyTokenLimit: 200_000,
   limits: { rpm: 10, rpd: 100, tpm: 8_000, tpd: 200_000 },
 };
 export const NVIDIA_NEMOTRON = {
   id: 'nvidia/nemotron-3.5-lightning', family: 'nemotron', free: true,
   // NVIDIA trial terms: internal evaluation only — never sensitive data.
   dataClasses: ['public', 'private'], tools: true, structured: true,
-  contextTokens: 131_072, dailyTokenLimit: null, quality: {},
+  contextTokens: 131_072, dailyTokenLimit: null,
+  // Proven execution-layer model for long-running agents (NVIDIA blog,
+  // Aug 2026): routing puts Lightning first for execution steps.
   limits: { rpm: null, rpd: null, tpm: null, tpd: null }, // not confirmed
 };
 
@@ -135,7 +137,7 @@ export class GeminiFlashProvider extends OpenAICompatibleProvider {
 
 /**
  * Live pool = whichever keys exist in env. No default model: membership
- * only; kernel selection scoring decides per step. Presence is checked
+ * only; the routing table decides per task type. Presence is checked
  * against `env`; adapters still read the key from process.env at call
  * time, so in the CLI (env === process.env) they agree.
  */

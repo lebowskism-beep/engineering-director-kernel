@@ -40,7 +40,10 @@ export class Tools {
   runTests() {
     const [cmd, args] = this.testCommand;
     return new Promise((res) => {
-      execFile(cmd, args, { cwd: this.root, timeout: 60_000 }, (err, stdout, stderr) => {
+      // Strip NODE_TEST_CONTEXT: inherited from a parent test runner it
+      // makes the child's tests silently not run (false-green verification).
+      const env = { ...process.env }; delete env.NODE_TEST_CONTEXT;
+      execFile(cmd, args, { cwd: this.root, timeout: 60_000, env }, (err, stdout, stderr) => {
         res({ ok: !err, exitCode: err?.code ?? 0, stdout: String(stdout).slice(-4000), stderr: String(stderr).slice(-2000) });
       });
     });

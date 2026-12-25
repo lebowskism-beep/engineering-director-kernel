@@ -10,13 +10,15 @@ limits and restarts. $0 by design. Evidence or it didn't happen.
 - **Idempotent steps**: replaying a completed step returns the recorded
   result without duplicating side effects.
 - **Quota reservation before network I/O**, reconciled with actual usage.
-- **Provider selection**: no default model, no proven-model/benchmark gate.
-  Hard eligibility gates first ($0/terms, privacy/data class, tool/context
-  fit, quota/health), then scoring on observed quality (unknown = neutral),
-  quota headroom, context fit, latency, reviewer diversity, stickiness.
-  Every decision and score breakdown is logged. No silent substitution.
+- **Model routing**: not a ranking system. A curated table maps each task
+  type to the model already proven for that work in real-world use, as a
+  deterministic preferred-model chain (below). Hard gates first ($0/terms,
+  privacy/data class, tool/context fit, quota/health/cooldown); fallback
+  walks to the next eligible model in the chain. Ledger logs task type,
+  chosen model, chain position, and gate/fallback reasons. No default
+  model, no scores, no silent substitution.
 - **Fallback**: on rate limit, timeout, malformed output, quota exhaustion,
-  or provider outage, pick the next eligible provider by the same scoring
+  or provider outage, walk to the next eligible model in the routing chain
   and restart from the last verified checkpoint. A provider is never
   retried within one step; unhealthy providers get a short cooldown so the
   next step doesn't reselect them. If every provider fails, the task stops
@@ -34,15 +36,39 @@ limits and restarts. $0 by design. Evidence or it didn't happen.
 
 | Provider / model | Key env | Free limits | Data classes | Role |
 |---|---|---|---|---|
-| Gemini 3.5 Flash-Lite | `GEMINI_API_KEY` | ~15 RPM / 500 RPD / 250K TPM | public only | volume: routine steps |
-| Gemini 3.8 Flash | `GEMINI_API_KEY` | ~5 RPM / 20 RPD / 250K TPM | public only | scarce: hard steps |
-| Groq GPT-OSS 120B | `GROQ_API_KEY` | ~10 RPM / 100 RPD / 8K TPM / 200K TPD | public, private, sensitive | fallback; only sensitive-eligible member |
-| NVIDIA Nemotron | `NVIDIA_API_KEY` | not confirmed (trial terms) | public, private | config only |
+| Gemini 3.5 Flash-Lite | `GEMINI_API_KEY` | ~15 RPM / 500 RPD / 250K TPM | public only | volume summarization/classification |
+| Gemini 3.8 Flash | `GEMINI_API_KEY` | ~5 RPM / 20 RPD / 250K TPM | public only | scarce: hard agentic coding, architecture |
+| Groq GPT-OSS 120B | `GROQ_API_KEY` | ~10 RPM / 100 RPD / 8K TPM / 200K TPD | public, private, sensitive | reasoning/tool-calling; only sensitive-eligible member |
+| NVIDIA Nemotron 3.5 Lightning | `NVIDIA_API_KEY` | not confirmed (trial terms) | public, private | primary workhorse: execution + standard coding |
 
-No default model: pool membership is whichever keys exist, and selection
-scoring decides per step. Quota headroom is fraction-of-budget-left scaled
-by log daily capacity, so Flash-Lite naturally wins routine steps and
-scarce Flash is preserved.
+Pool membership is whichever keys exist; the routing table below decides
+per task type. A pool member absent from a chain is fallback-only, never
+excluded.
+
+## Routing table (proven model per task type)
+
+| Task type | Chain (preferred first) | Why |
+|---|---|---|
+| `plan`, `debug` (hard agentic/long-horizon coding, terminal debugging, architecture) | Gemini 3.8 Flash → Nemotron → Groq → Flash-Lite | Flash is Google's proven workhorse for long-horizon SWE/agents: 90.8% Terminal-Bench 2.1, 61.6% SWE-Bench Pro, 73.7% DeepSWE ([kie.ai comparison](https://kie.ai/blog/gemini-3-8-flash-vs-claude)); independent workload eval strong on Python + terminal debugging (discuss.ai.google.dev, Dec 2026). Scarce (20 RPD), so reserved for hard steps. |
+| `code` (routine/standard coding), `execution`, `routine` (tool calls, validation, structured output, delegation) | Nemotron Lightning → Flash-Lite → Groq → Flash (`code`: Nemotron → Flash → Groq → Flash-Lite) | Lightning is NVIDIA's proven execution-layer model for long-running agents: high-volume tool calls, result validation, subagent delegation, harness-optimized training ([NVIDIA developer blog, Aug 2026](https://developer.nvidia.com/blog/nvidia-nemotron-3-5-lightning-delivers-fast-accurate-specialized-task-execution-for-long-running-agents/)). Primary workhorse where that role fits. |
+| `reasoning` (reasoning-heavy, tool/function-calling, private/sensitive) | Groq GPT-OSS 120B → Flash → Flash-Lite → Nemotron | GPT-OSS 120B proven near o4-mini parity on core reasoning with strong tool use/function calling ([OpenAI, Introducing gpt-oss](https://openai.com/index/introducing-gpt-oss/)). Only sensitive-eligible member; privacy gate enforces it regardless of chain. |
+| `summarize` (summarization/classification, high-volume small steps) | Flash-Lite → Nemotron → Groq → Flash | Flash-Lite's proven volume/cost tier (500 RPD free); preserves scarce Flash/Groq budget. |
+| `review` | different family than the author first (Flash reviews GPT-OSS-authored, Groq reviews Gemini-authored), then chain fallback | Adversarial check shouldn't share the author's blind spots. |
+
+**Nemotron, honestly**: Lightning is the execution tier (30B MoE, 3B
+active) — the heavy coding numbers belong to its family: Nemotron 3.5
+Super at SWE-bench Verified 71.1 / Terminal-Bench 2.1 66.7
+([NVIDIA model card](https://build.nvidia.com/nvidia/nemotron-3.5-super-vl-120b-a12b/modelcard),
+NVIDIA-reported), Cascade-3 agentic coding at SWE Verified 75.7 /
+Terminal-Bench 2.1 85.3 (NVIDIA-reported). Lightning's own proven role
+is execution, which is exactly where routing puts it first. The model ID
+is env-configurable (`NVIDIA_MODEL`), so the strongest free NIM variant
+available can be swapped in without code changes. Trial terms still
+exclude sensitive data — the privacy gate is unchanged.
+
+**Escalation**: failed verification reclassifies the next step as `debug`
+(Flash-first chain); malformed output walks up the current chain to the
+next eligible model. Bounded, logged with reason. Simple rules, no score.
 
 **Privacy**: the Gemini free tier may train on submitted data, so Gemini
 is gated to `public` data only — never private or sensitive. Nemotron's
@@ -60,7 +86,7 @@ kernel daily budget is effective: RPD x ~2k tokens per typical step
 ## Run it
 
 ```sh
-npm test     # 23 tests: idempotency, privacy, quota, fallback, restart-resume, adapter, e2e
+npm test     # 30 tests: routing, gates, quota, fallback, escalation, restart-resume, adapter, e2e
 npm run demo # Groq rate-limits -> Nemotron fallback -> planted defect fixed
 npm run live # real acceptance vs examples/synthetic; pool = whichever of
              # GEMINI_API_KEY / GROQ_API_KEY / NVIDIA_API_KEY are in env

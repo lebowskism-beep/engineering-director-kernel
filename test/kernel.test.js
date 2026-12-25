@@ -28,10 +28,10 @@ test('privacy gate: sensitive data never selects Nemotron trial route', () => {
   assert.ok(reasons.find(r => r.provider === NVIDIA_NEMOTRON.id).fail.includes('data_class'));
 });
 
-test('no default model, unknown quality is neutral not excluded', () => {
+test('no default model, unlisted pool member is fallback-only not excluded', () => {
   const log = new EventLog();
-  const a = { ...GROQ_GPT_OSS_120B, id: 'a/model', quality: {} };
-  const b = { ...GROQ_GPT_OSS_120B, id: 'b/model', quality: {} };
+  const a = { ...GROQ_GPT_OSS_120B, id: 'a/model' };
+  const b = { ...GROQ_GPT_OSS_120B, id: 'b/model' };
   const { ranked } = selectProvider([b, a], step, log);
   assert.equal(ranked.length, 2);
 });
@@ -45,15 +45,14 @@ test('quota reservation blocks over-limit provider', () => {
 
 test('rate limit falls back and restarts from checkpoint', async () => {
   const groq = new FakeProvider(GROQ_GPT_OSS_120B, [{ rateLimit: true }]);
-  const nemo = new FakeProvider(NVIDIA_NEMOTRON, [{ text: 'ok' }]);
-  const k = new Kernel({ providers: [groq.descriptor, nemo.descriptor] });
-  // Force Groq first via quality, then watch it fall back.
-  groq.descriptor = { ...groq.descriptor, quality: { implement: 1 } };
-  k.providers = [groq.descriptor, nemo.descriptor];
+  const lite = new FakeProvider(GEMINI_FLASH_LITE, [{ text: 'ok' }]);
+  const k = new Kernel({ providers: [groq.descriptor, lite.descriptor] });
+  // Code chain puts Groq ahead of Flash-Lite; watch it fall back.
+  k.providers = [groq.descriptor, lite.descriptor];
   const t = k.createTask('x'); k.checkpoint(t, 'start', {});
-  const byId = { [groq.descriptor.id]: groq, [nemo.descriptor.id]: nemo };
+  const byId = { [groq.descriptor.id]: groq, [lite.descriptor.id]: lite };
   const out = await k.modelStep(t, step, (p) => byId[p.id].call());
-  assert.equal(out.providerId, nemo.descriptor.id);
+  assert.equal(out.providerId, lite.descriptor.id);
   assert.ok(k.ledger(t).some(e => e.type === 'model.fallback' && e.payload.from === groq.descriptor.id));
 });
 
@@ -79,7 +78,8 @@ test('end-to-end: planted defect fixed, tests green, ledger complete', async () 
 });
 
 // --- Phase 2 hardening -------------------------------------------------
-const forcedFirst = (fake) => { fake.descriptor = { ...fake.descriptor, quality: { implement: 1 } }; return fake; };
+// Code/plan/debug chains put Groq ahead of Flash-Lite.
+const forcedFirst = (fake) => fake;
 const byIdOf = (...fakes) => Object.fromEntries(fakes.map(f => [f.descriptor.id, f]));
 const FIX = { tool: 'apply_patch', args: {
   path: 'src/tasks.js',
@@ -94,11 +94,11 @@ const syntheticWork = () => {
 
 test('timeout falls back from checkpoint; reservation stands', async () => {
   const groq = forcedFirst(new FakeProvider(GROQ_GPT_OSS_120B, [{ timeout: true }]));
-  const nemo = new FakeProvider(NVIDIA_NEMOTRON, [{ text: 'ok' }]);
-  const k = new Kernel({ providers: [groq.descriptor, nemo.descriptor] });
+  const lite = new FakeProvider(GEMINI_FLASH_LITE, [{ text: 'ok' }]);
+  const k = new Kernel({ providers: [groq.descriptor, lite.descriptor] });
   const t = k.createTask('x'); const cp = k.checkpoint(t, 'start', {});
-  const out = await k.modelStep(t, step, (p) => byIdOf(groq, nemo)[p.id].call());
-  assert.equal(out.providerId, nemo.descriptor.id);
+  const out = await k.modelStep(t, step, (p) => byIdOf(groq, lite)[p.id].call());
+  assert.equal(out.providerId, lite.descriptor.id);
   const fb = k.ledger(t).find(e => e.type === 'model.fallback');
   assert.equal(fb.payload.reason, 'timeout'); assert.equal(fb.payload.checkpoint, cp);
   assert.equal(k.log.quotaRow(groq.descriptor.id).reserved, step.estimatedTokens); // may have burned tokens
@@ -106,20 +106,20 @@ test('timeout falls back from checkpoint; reservation stands', async () => {
 
 test('kernel enforces timeout on a hanging provider', async () => {
   const groq = forcedFirst(new FakeProvider(GROQ_GPT_OSS_120B, [{ hang: true }]));
-  const nemo = new FakeProvider(NVIDIA_NEMOTRON, [{ text: 'ok' }]);
-  const k = new Kernel({ providers: [groq.descriptor, nemo.descriptor] });
+  const lite = new FakeProvider(GEMINI_FLASH_LITE, [{ text: 'ok' }]);
+  const k = new Kernel({ providers: [groq.descriptor, lite.descriptor] });
   const t = k.createTask('x'); k.checkpoint(t, 'start', {});
-  const out = await k.modelStep(t, { ...step, timeoutMs: 25 }, (p, o) => byIdOf(groq, nemo)[p.id].call({}, o));
-  assert.equal(out.providerId, nemo.descriptor.id);
+  const out = await k.modelStep(t, { ...step, timeoutMs: 25 }, (p, o) => byIdOf(groq, lite)[p.id].call({}, o));
+  assert.equal(out.providerId, lite.descriptor.id);
   assert.ok(k.ledger(t).some(e => e.type === 'model.fallback' && e.payload.reason === 'timeout'));
 });
 
 test('malformed model output falls back; task still completes', async () => {
   const work = syntheticWork();
   const groq = forcedFirst(new FakeProvider(GROQ_GPT_OSS_120B, [{ malformed: true }]));
-  const nemo = new FakeProvider(NVIDIA_NEMOTRON, [{ action: FIX }, { action: { tool: 'done' } }]);
-  const kernel = new Kernel({ providers: [groq.descriptor, nemo.descriptor] });
-  const { ok, ledger } = await runTask(kernel, new Tools(work), [groq, nemo], { goal: 'Reject empty titles' });
+  const lite = new FakeProvider(GEMINI_FLASH_LITE, [{ action: FIX }, { action: { tool: 'done' } }]);
+  const kernel = new Kernel({ providers: [groq.descriptor, lite.descriptor] });
+  const { ok, ledger } = await runTask(kernel, new Tools(work), [groq, lite], { goal: 'Reject empty titles' });
   assert.equal(ok, true);
   assert.ok(ledger.some(e => e.type === 'model.fallback' && e.payload.reason === 'malformed_output'));
 });
@@ -127,34 +127,34 @@ test('malformed model output falls back; task still completes', async () => {
 test('malformed everywhere stops cleanly at checkpoint', async () => {
   const work = syntheticWork();
   const groq = new FakeProvider(GROQ_GPT_OSS_120B, [{ malformed: true }]);
-  const nemo = new FakeProvider(NVIDIA_NEMOTRON, [{ malformed: true }]);
-  const kernel = new Kernel({ providers: [groq.descriptor, nemo.descriptor] });
-  await assert.rejects(runTask(kernel, new Tools(work), [groq, nemo], { goal: 'x' }),
+  const lite = new FakeProvider(GEMINI_FLASH_LITE, [{ malformed: true }]);
+  const kernel = new Kernel({ providers: [groq.descriptor, lite.descriptor] });
+  await assert.rejects(runTask(kernel, new Tools(work), [groq, lite], { goal: 'x' }),
     (e) => e.code === 'fallback_exhausted' && e.cause === 'malformed_output');
-  assert.equal(groq.calls, 1); assert.equal(nemo.calls, 1); // never retried within a step
+  assert.equal(groq.calls, 1); assert.equal(lite.calls, 1); // never retried within a step
 });
 
 test('quota exhaustion mid-task routes next step to other provider', async () => {
-  const groqDesc = { ...GROQ_GPT_OSS_120B, dailyTokenLimit: 2000, quality: { implement: 1 } };
+  const groqDesc = { ...GROQ_GPT_OSS_120B, dailyTokenLimit: 2000 };
   const groq = new FakeProvider(groqDesc, [{ text: 'a', usageTokens: 1500 }]);
-  const nemo = new FakeProvider(NVIDIA_NEMOTRON, [{ text: 'b' }]);
-  const k = new Kernel({ providers: [groqDesc, nemo.descriptor] });
+  const lite = new FakeProvider(GEMINI_FLASH_LITE, [{ text: 'b' }]);
+  const k = new Kernel({ providers: [groqDesc, lite.descriptor] });
   const t = k.createTask('x'); k.checkpoint(t, 'start', {});
-  const call = (p) => byIdOf(groq, nemo)[p.id].call();
+  const call = (p) => byIdOf(groq, lite)[p.id].call();
   assert.equal((await k.modelStep(t, step, call)).providerId, groqDesc.id);
-  assert.equal((await k.modelStep(t, step, call)).providerId, nemo.descriptor.id); // 1500+1500 > 2000
+  assert.equal((await k.modelStep(t, step, call)).providerId, lite.descriptor.id); // 1500+1500 > 2000
 });
 
 test('provider-reported quota exhaustion falls back and sticks', async () => {
   const groq = forcedFirst(new FakeProvider(GROQ_GPT_OSS_120B, [{ quotaExhausted: true }]));
-  const nemo = new FakeProvider(NVIDIA_NEMOTRON, [{ text: 'ok' }, { text: 'ok2' }]);
-  const k = new Kernel({ providers: [groq.descriptor, nemo.descriptor] });
+  const lite = new FakeProvider(GEMINI_FLASH_LITE, [{ text: 'ok' }, { text: 'ok2' }]);
+  const k = new Kernel({ providers: [groq.descriptor, lite.descriptor] });
   const t = k.createTask('x'); k.checkpoint(t, 'start', {});
-  const call = (p) => byIdOf(groq, nemo)[p.id].call();
-  assert.equal((await k.modelStep(t, step, call)).providerId, nemo.descriptor.id);
+  const call = (p) => byIdOf(groq, lite)[p.id].call();
+  assert.equal((await k.modelStep(t, step, call)).providerId, lite.descriptor.id);
   assert.ok(k.ledger(t).some(e => e.type === 'model.fallback' && e.payload.reason === 'quota_exhausted'));
   assert.equal(k.log.quotaRow(groq.descriptor.id).reserved, GROQ_GPT_OSS_120B.dailyTokenLimit);
-  assert.equal((await k.modelStep(t, step, call)).providerId, nemo.descriptor.id); // gate keeps it out
+  assert.equal((await k.modelStep(t, step, call)).providerId, lite.descriptor.id); // gate keeps it out
   assert.equal(groq.calls, 1);
 });
 
@@ -305,18 +305,19 @@ test('privacy gate: gemini free tier is public/synthetic only', () => {
   assert.deepEqual(ranked.map(r => r.provider.id), [GROQ_GPT_OSS_120B.id]);
 });
 
-test('selection favors flash-lite for routine steps, preserves scarce flash', () => {
+test('selection favors flash-lite for summarization, preserves scarce flash', () => {
   const pool = [GEMINI_FLASH, GROQ_GPT_OSS_120B, NVIDIA_NEMOTRON, GEMINI_FLASH_LITE];
   const log = new EventLog();
-  const { chosen, ranked } = selectProvider(pool, step, log);
+  const routine = { ...step, taskType: 'summarize' };
+  const { chosen, ranked } = selectProvider(pool, routine, log);
   assert.equal(chosen.provider.id, GEMINI_FLASH_LITE.id);
   // Scarce Flash (20 RPD) ranks below Groq fallback, not second.
   assert.deepEqual(ranked.map(r => r.provider.id),
-    [GEMINI_FLASH_LITE.id, GROQ_GPT_OSS_120B.id, GEMINI_FLASH.id, NVIDIA_NEMOTRON.id]);
-  // After a day of routine Lite use, headroom still keeps Lite first
-  // until its effective budget is genuinely dented.
+    [GEMINI_FLASH_LITE.id, NVIDIA_NEMOTRON.id, GROQ_GPT_OSS_120B.id, GEMINI_FLASH.id]);
+  // After a day of Lite use, the chain still puts Lite first
+  // until its quota gate actually closes.
   log.reserveQuota(GEMINI_FLASH_LITE.id, 100_000, GEMINI_FLASH_LITE.dailyTokenLimit);
-  assert.equal(selectProvider(pool, step, log).chosen.provider.id, GEMINI_FLASH_LITE.id);
+  assert.equal(selectProvider(pool, routine, log).chosen.provider.id, GEMINI_FLASH_LITE.id);
   // Descriptor limits map: effective daily budget = RPD x ~2k tokens.
   assert.equal(GEMINI_FLASH_LITE.dailyTokenLimit, GEMINI_FLASH_LITE.limits.rpd * 2000);
   assert.equal(GEMINI_FLASH.dailyTokenLimit, GEMINI_FLASH.limits.rpd * 2000);
@@ -330,4 +331,126 @@ test('live pool = whichever keys exist, no default model', () => {
   assert.deepEqual(ids({ GROQ_API_KEY: 'x' }), [GROQ_GPT_OSS_120B.id]);
   assert.deepEqual(ids({ GEMINI_API_KEY: 'x', GROQ_API_KEY: 'x', NVIDIA_API_KEY: 'x' }),
     [GEMINI_FLASH_LITE.id, GEMINI_FLASH.id, GROQ_GPT_OSS_120B.id, NVIDIA_NEMOTRON.id]);
+});
+
+// --- Curated routing table: proven model per task type -----------------
+const FULL_POOL = [GEMINI_FLASH_LITE, GEMINI_FLASH, GROQ_GPT_OSS_120B, NVIDIA_NEMOTRON];
+const route = (taskType, extra = {}, pool = FULL_POOL, log = new EventLog()) =>
+  selectProvider(pool, { ...step, taskType, ...extra }, log);
+
+test('routing: each task type goes to its proven model', () => {
+  // Hard agentic coding / terminal debug / architecture -> Gemini Flash.
+  for (const t of ['plan', 'debug'])
+    assert.equal(route(t).chosen.provider.id, GEMINI_FLASH.id, t);
+  // Routine/standard coding -> Nemotron workhorse first, Flash escalation.
+  for (const t of ['code', 'implement'])
+    assert.equal(route(t).chosen.provider.id, NVIDIA_NEMOTRON.id, t);
+  assert.equal(route('code').ranked[1].provider.id, GEMINI_FLASH.id);
+  // Reasoning / tool-calling -> GPT-OSS 120B via Groq.
+  assert.equal(route('reasoning').chosen.provider.id, GROQ_GPT_OSS_120B.id);
+  // Agent execution / routine agent steps -> Nemotron Lightning first
+  // (NVIDIA's proven execution-layer model for long-running agents).
+  for (const t of ['execution', 'routine'])
+    assert.equal(route(t).chosen.provider.id, NVIDIA_NEMOTRON.id, t);
+  assert.deepEqual(route('execution').ranked.map(r => r.provider.id),
+    [NVIDIA_NEMOTRON.id, GEMINI_FLASH_LITE.id, GROQ_GPT_OSS_120B.id, GEMINI_FLASH.id]);
+  // Summarize / classify -> Flash-Lite volume tier.
+  for (const t of ['summarize', 'classify'])
+    assert.equal(route(t).chosen.provider.id, GEMINI_FLASH_LITE.id, t);
+  // Nemotron is second in hard chains (escalation both ways), second in
+  // summarization, last only in reasoning where Groq/Flash lead.
+  for (const t of ['plan', 'debug', 'summarize'])
+    assert.equal(route(t).ranked[1].provider.id, NVIDIA_NEMOTRON.id, t);
+  assert.equal(route('reasoning').ranked.at(-1).provider.id, NVIDIA_NEMOTRON.id);
+  // Chain position is deterministic and reported.
+  assert.equal(route('plan').chosen.chainPosition, 0);
+  assert.deepEqual(route('summarize').ranked.map(r => r.provider.id),
+    [GEMINI_FLASH_LITE.id, NVIDIA_NEMOTRON.id, GROQ_GPT_OSS_120B.id, GEMINI_FLASH.id]);
+});
+
+test('routing: gates override the chain (sensitive -> Groq, quota -> next)', () => {
+  // Plan chain starts at Flash, but sensitive data gates Gemini out.
+  const sensitive = route('plan', { dataClass: 'sensitive' });
+  assert.equal(sensitive.chosen.provider.id, GROQ_GPT_OSS_120B.id);
+  assert.ok(sensitive.reasons.find(r => r.provider === GEMINI_FLASH.id).fail.includes('data_class'));
+  // Private data also gates Gemini out; Groq still first eligible.
+  assert.equal(route('debug', { dataClass: 'private' }).chosen.provider.id, NVIDIA_NEMOTRON.id);
+  // Quota gate on the preferred model walks to next in chain.
+  const log = new EventLog();
+  log.reserveQuota(GEMINI_FLASH.id, GEMINI_FLASH.dailyTokenLimit, GEMINI_FLASH.dailyTokenLimit);
+  assert.equal(route('plan', {}, FULL_POOL, log).chosen.provider.id, NVIDIA_NEMOTRON.id); // Flash -> Nemotron
+  // Context gate: huge context need leaves only the 1M-context Geminis.
+  assert.equal(route('reasoning', { contextTokens: 500_000 }).chosen.provider.id, GEMINI_FLASH.id);
+});
+
+test('routing: 429 falls to next in chain, ledger logs position + reason', async () => {
+  const flash = new FakeProvider(GEMINI_FLASH, [{ rateLimit: true }]);
+  const nemo = new FakeProvider(NVIDIA_NEMOTRON, [{ text: 'ok' }]);
+  const k = new Kernel({ providers: [flash.descriptor, nemo.descriptor] });
+  const t = k.createTask('x'); k.checkpoint(t, 'start', {});
+  const out = await k.modelStep(t, { ...step, taskType: 'debug' }, (p) => byIdOf(flash, nemo)[p.id].call());
+  assert.equal(out.providerId, nemo.descriptor.id);
+  const selected = k.ledger(t).filter(e => e.type === 'model.selected');
+  assert.equal(selected[0].payload.provider, GEMINI_FLASH.id);
+  assert.equal(selected[0].payload.taskType, 'debug');
+  assert.equal(selected[0].payload.chainPosition, 0);
+  assert.equal(selected[1].payload.chainPosition, 1);
+  const fb = k.ledger(t).find(e => e.type === 'model.fallback');
+  assert.equal(fb.payload.reason, 'rate_limited'); assert.equal(fb.payload.chainPosition, 0);
+});
+
+test('routing: review goes to a different family than the author', () => {
+  assert.equal(route('review', { authorFamily: 'gemini' }).chosen.provider.id, GROQ_GPT_OSS_120B.id);
+  assert.equal(route('review', { authorFamily: 'gpt-oss' }).chosen.provider.id, GEMINI_FLASH.id);
+  assert.equal(route('review', { authorFamily: 'nemotron' }).chosen.provider.id, GEMINI_FLASH.id);
+  // Sensitive review: gates leave Groq regardless of author.
+  assert.equal(route('review', { authorFamily: 'gpt-oss', dataClass: 'sensitive' }).chosen.provider.id,
+    GROQ_GPT_OSS_120B.id);
+});
+
+test('escalation: malformed summarize output walks up the chain', async () => {
+  const lite = new FakeProvider(GEMINI_FLASH_LITE, [{ malformed: true }]);
+  const nemo = new FakeProvider(NVIDIA_NEMOTRON, [{ text: 'ok' }]);
+  const k = new Kernel({ providers: [lite.descriptor, nemo.descriptor] });
+  const t = k.createTask('x'); k.checkpoint(t, 'start', {});
+  const out = await k.modelStep(t, { ...step, taskType: 'summarize' },
+    (p) => byIdOf(lite, nemo)[p.id].call(), (o) => o.text === 'ok');
+  assert.equal(out.providerId, nemo.descriptor.id); // Lite -> Nemotron, next in chain
+  const esc = k.ledger(t).find(e => e.type === 'model.escalated');
+  assert.equal(esc.payload.reason, 'malformed_output');
+  assert.equal(esc.payload.provider, GEMINI_FLASH_LITE.id);
+});
+
+test('agent classifies steps and escalates on failed verification', async () => {
+  const work = syntheticWork();
+  // Claim done immediately (tests fail), then fix, then done for real.
+  const fake = new FakeProvider(GROQ_GPT_OSS_120B,
+    [{ action: { tool: 'done' } }, { action: FIX }, { action: { tool: 'done' } }]);
+  const kernel = new Kernel({ providers: [fake.descriptor] });
+  const { ok, ledger } = await runTask(kernel, new Tools(work), [fake], { goal: 'Reject empty titles' });
+  assert.equal(ok, true);
+  const types = ledger.filter(e => e.type === 'model.selected').map(e => e.payload.taskType);
+  assert.deepEqual(types, ['plan', 'debug', 'execution']); // plan first, debug after failed verify
+  const esc = ledger.find(e => e.type === 'model.escalated');
+  assert.equal(esc.payload.reason, 'verification_failed');
+  assert.equal(esc.payload.to, 'debug');
+});
+
+test('agent review pass: different-family reviewer approves completion', async () => {
+  const work = syntheticWork();
+  // Plan routes to Flash (fix), execution routes to Nemotron (done claim),
+  // review of Gemini/Nemotron-authored work routes to Groq.
+  const flash = new FakeProvider(GEMINI_FLASH, [{ action: FIX }]);
+  const nemo = new FakeProvider(NVIDIA_NEMOTRON, [{ action: { tool: 'done' } }]);
+  const groq = new FakeProvider(GROQ_GPT_OSS_120B, [{ text: '{"approve":true}' }]);
+  const kernel = new Kernel({ providers: [flash.descriptor, nemo.descriptor, groq.descriptor] });
+  const { ok, ledger } = await runTask(kernel, new Tools(work), [flash, nemo, groq],
+    { goal: 'Reject empty titles', review: true });
+  assert.equal(ok, true);
+  const reviewed = ledger.find(e => e.type === 'task.reviewed');
+  assert.equal(reviewed.payload.provider, GROQ_GPT_OSS_120B.id);
+  assert.equal(reviewed.payload.approve, true);
+  // Execution step really went to Nemotron Lightning.
+  const exec = ledger.find(e => e.type === 'model.selected' && e.payload.taskType === 'execution');
+  assert.equal(exec.payload.provider, NVIDIA_NEMOTRON.id);
 });

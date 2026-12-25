@@ -10,7 +10,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Kernel, EventLog } from './kernel.js';
 import { Tools } from './tools.js';
-import { FakeProvider, livePool, GROQ_GPT_OSS_120B, NVIDIA_NEMOTRON } from './providers.js';
+import { FakeProvider, livePool, GROQ_GPT_OSS_120B, GEMINI_FLASH_LITE } from './providers.js';
 import { runTask } from './agent.js';
 
 const GOAL = 'Fix POST /tasks validation in src/tasks.js so empty and whitespace-only titles are rejected with status 400; existing tests must pass.';
@@ -36,9 +36,9 @@ if (mode === 'demo') {
     replace: "  if (typeof input?.title !== 'string' || input.title.trim() === '') return { status: 400, error: 'title required' };",
   } };
   const groq = new FakeProvider(GROQ_GPT_OSS_120B, [{ rateLimit: true, retryAfterMs: 60_000 }]);
-  const nemotron = new FakeProvider(NVIDIA_NEMOTRON, [{ action: fix }, { action: { tool: 'done' } }]);
-  const kernel = new Kernel({ log: new EventLog(join(work, 'ledger.db')), providers: [groq.descriptor, nemotron.descriptor] });
-  const { ok, ledger } = await runTask(kernel, new Tools(work), [groq, nemotron], { goal: GOAL });
+  const lite = new FakeProvider(GEMINI_FLASH_LITE, [{ action: fix }, { action: { tool: 'done' } }]);
+  const kernel = new Kernel({ log: new EventLog(join(work, 'ledger.db')), providers: [groq.descriptor, lite.descriptor] });
+  const { ok, ledger } = await runTask(kernel, new Tools(work), [groq, lite], { goal: GOAL });
   report(ok, ledger, 'DEMO PASS: fallback + checkpoint restart + planted defect fixed + tests green.');
 } else if (mode === 'live') {
   const adapters = livePool();
@@ -46,7 +46,7 @@ if (mode === 'demo') {
     console.error('live mode needs at least one provider key in the environment:');
     console.error('  GEMINI_API_KEY  Google Gemini free tier (Flash-Lite + Flash)');
     console.error('  GROQ_API_KEY    Groq free tier (GPT-OSS 120B)');
-    console.error('  NVIDIA_API_KEY  NVIDIA Nemotron (config only, trial terms)');
+    console.error('  NVIDIA_API_KEY  NVIDIA Nemotron Lightning (execution layer, trial terms)');
     console.error('Example: GEMINI_API_KEY=... npm run live');
     process.exit(2);
   }

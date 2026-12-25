@@ -106,11 +106,79 @@ export class EventLog {
  * Provider descriptor:
  * { id, family, free:true, dataClasses:['public','private','sensitive'],
  *   tools:bool, structured:bool, contextTokens, dailyTokenLimit,
- *   quality:{taskType:0..1}, limits?:{rpm,rpd,tpm,tpd} (documentary;
- *   only dailyTokenLimit + cooldown are enforced) }
- * No default model. No proven-model/benchmark gate: unknown quality = neutral.
+ *   limits?:{rpm,rpd,tpm,tpd} (documentary; only dailyTokenLimit +
+ *   cooldown are enforced) }
+ *
+ * Model choice is NOT a ranking system. It is a curated routing table:
+ * each task type maps to the model already proven for that work in
+ * real-world use (evidence in README), as a deterministic preferred-model
+ * chain. Hard gates (free/terms, privacy/data class, tool/context fit,
+ * quota/health/cooldown) filter the chain; fallback walks to the next
+ * eligible model in the chain. No scores, no priors, no default model:
+ * a pool member absent from a chain is fallback-only, never excluded.
  */
-export function selectProvider(providers, step, log, currentProviderId = null) {
+const FLASH = 'google/gemini-3.8-flash';
+const LITE = 'google/gemini-3.5-flash-lite';
+const GROQ = 'groq/gpt-oss-120b';
+const NEMOTRON = 'nvidia/nemotron-3.5-lightning';
+export const ROUTING = {
+  // Agentic/long-horizon coding, terminal debugging, architecture:
+  // Gemini 3.8 Flash proven workhorse (Terminal-Bench/SWE-Bench), then
+  // Nemotron Lightning (harness-optimized agent execution), then Groq.
+  plan: [FLASH, NEMOTRON, GROQ, LITE],
+  debug: [FLASH, NEMOTRON, GROQ, LITE],
+  // Routine/standard coding: Nemotron is the primary workhorse;
+  // Flash is the escalation target on failure (and vice versa above).
+  code: [NEMOTRON, FLASH, GROQ, LITE],
+  // Agent execution layer — high-volume tool calls, result validation,
+  // structured output, subagent delegation, routine agent steps:
+  // Nemotron 3.5 Lightning is NVIDIA's proven model for exactly this.
+  execution: [NEMOTRON, LITE, GROQ, FLASH],
+  routine: [NEMOTRON, LITE, GROQ, FLASH],
+  // Reasoning-heavy, tool/function-calling, private/sensitive data:
+  // GPT-OSS 120B proven near o4-mini reasoning + strong tool use;
+  // also the only sensitive-eligible member (gates enforce that anyway;
+  // Nemotron trial terms exclude sensitive data).
+  reasoning: [GROQ, FLASH, LITE, NEMOTRON],
+  // Summarization/classification: Flash-Lite's proven volume/cost role.
+  summarize: [LITE, NEMOTRON, GROQ, FLASH],
+  // Review is author-relative; see reviewChain().
+};
+export function reviewChain(authorFamily) {
+  if (authorFamily === 'gemini') return [GROQ, NEMOTRON, FLASH, LITE];
+  if (authorFamily === 'gpt-oss') return [FLASH, LITE, NEMOTRON, GROQ];
+  if (authorFamily === 'nemotron') return [FLASH, GROQ, LITE, NEMOTRON];
+  return [FLASH, GROQ, LITE, NEMOTRON];
+}
+const TASK_ALIASES = { implement: 'code', architect: 'plan', 'test-write': 'code', classify: 'summarize', compact: 'summarize' };
+
+/** Normalize a step's classification. Unknown data class defaults to
+ *  sensitive (safest gate); unknown task type routes as routine. */
+export function classifyStep(step = {}) {
+  const taskType = TASK_ALIASES[step.taskType] ?? step.taskType ?? 'routine';
+  return {
+    taskType: ROUTING[taskType] || taskType === 'review' ? taskType : 'routine',
+    dataClass: step.dataClass ?? 'sensitive',
+    contextTokens: step.contextTokens ?? 4000,
+    estimatedTokens: step.estimatedTokens ?? 2000,
+    needsTools: step.needsTools ?? false,
+    needsStructured: step.needsStructured ?? false,
+    authorFamily: step.authorFamily ?? null,
+    timeoutMs: step.timeoutMs,
+  };
+}
+export function chainFor(step) {
+  const c = classifyStep(step);
+  return c.taskType === 'review' ? reviewChain(c.authorFamily) : ROUTING[c.taskType];
+}
+
+export function selectProvider(providers, rawStep, log) {
+  const step = classifyStep(rawStep);
+  const chain = chainFor(step);
+  const position = (p) => {
+    const i = chain.indexOf(p.id);
+    return i === -1 ? chain.length + providers.indexOf(p) : i; // unlisted = fallback-only
+  };
   const reasons = [];
   const eligible = [];
   for (const p of providers) {
@@ -123,25 +191,12 @@ export function selectProvider(providers, step, log, currentProviderId = null) {
     const q = log.quotaRow(p.id);
     if (Date.now() < q.cooldown_until) fail.push('cooldown');
     if (p.dailyTokenLimit != null && q.reserved + step.estimatedTokens > p.dailyTokenLimit) fail.push('quota');
-    if (fail.length) { reasons.push({ provider: p.id, eligible: false, fail }); continue; }
-    const quality = p.quality?.[step.taskType] ?? 0.5; // neutral prior, never exclusion
-    // Headroom = fraction of daily budget left, scaled by log capacity:
-    // a provider with 25x the daily budget has more real headroom than a
-    // scarce one even when both are untouched, so routine steps naturally
-    // favor high-volume pool members and preserve scarce ones. Unknown
-    // budget = neutral 0.5, never assumed infinite.
-    const headroom = p.dailyTokenLimit
-      ? (1 - q.reserved / p.dailyTokenLimit) * Math.min(1, Math.log10(p.dailyTokenLimit) / 6)
-      : 0.5;
-    const contextFit = Math.min(1, p.contextTokens / Math.max(1, step.contextTokens * 2));
-    const diversity = step.taskType === 'review' && step.authorFamily && p.family !== step.authorFamily ? 0.1 : 0;
-    const stickiness = p.id === currentProviderId ? 0.05 : 0;
-    const score = quality * 0.5 + headroom * 0.25 + contextFit * 0.15 + diversity + stickiness;
-    eligible.push({ provider: p, score, breakdown: { quality, headroom, contextFit, diversity, stickiness } });
-    reasons.push({ provider: p.id, eligible: true, score });
+    if (fail.length) { reasons.push({ provider: p.id, eligible: false, fail, chainPosition: position(p) }); continue; }
+    eligible.push({ provider: p, chainPosition: position(p) });
+    reasons.push({ provider: p.id, eligible: true, chainPosition: position(p) });
   }
-  eligible.sort((a, b) => b.score - a.score || a.provider.id.localeCompare(b.provider.id));
-  return { chosen: eligible[0] ?? null, ranked: eligible, reasons };
+  eligible.sort((a, b) => a.chainPosition - b.chainPosition);
+  return { chosen: eligible[0] ?? null, ranked: eligible, reasons, classification: step, chain };
 }
 
 export class Kernel {
@@ -190,24 +245,27 @@ export class Kernel {
    * Ask a model for one step, with selection, quota reservation, timeout,
    * output validation, and fallback: on a transient provider failure
    * (rate limit, timeout, malformed output, quota gone, provider down)
-   * pick the next eligible provider by the same scoring and restart from
+   * walk to the next eligible model in the task's routing chain and restart from
    * the last verified checkpoint. A provider is never retried within one
    * step. `call(provider, {signal})` performs the request;
    * `validate(out)` returning false marks the output malformed.
    */
-  async modelStep(taskId, step, call, validate = null) {
+  async modelStep(taskId, rawStep, call, validate = null) {
     const tried = new Set(); let lastErr = null;
+    let step = classifyStep(rawStep);
     for (let attempt = 0; attempt <= this.maxFallbacks; attempt++) {
       const pool = this.providers.filter(p => !tried.has(p.id));
-      const { chosen, reasons } = selectProvider(pool, step, this.log, null);
+      const { chosen, reasons, classification, chain } = selectProvider(pool, step, this.log);
       if (!chosen) {
-        this.log.append(taskId, 'model.no_eligible_provider', { step: step.taskType, reasons, tried: [...tried] });
+        this.log.append(taskId, 'model.no_eligible_provider', { step: step.taskType, classification, reasons, tried: [...tried] });
         if (lastErr) throw new KernelError('fallback_exhausted',
           `All eligible providers failed (${lastErr.code}); state preserved at checkpoint`, { reasons, cause: lastErr.code });
         throw new KernelError('no_eligible_provider', 'No eligible free provider; state preserved at checkpoint', { reasons });
       }
       const p = chosen.provider; tried.add(p.id);
-      this.log.append(taskId, 'model.selected', { provider: p.id, score: chosen.score, breakdown: chosen.breakdown, attempt });
+      this.log.append(taskId, 'model.selected', { provider: p.id, taskType: step.taskType,
+        chainPosition: chosen.chainPosition, chain, classification, attempt,
+        gateReasons: reasons.filter(r => !r.eligible) });
       let reserved = false;
       try {
         this.log.reserveQuota(p.id, step.estimatedTokens, p.dailyTokenLimit); reserved = true;
@@ -220,10 +278,16 @@ export class Kernel {
         if (validate && !validate(out)) throw new MalformedOutputError(p.id, 'output failed validation');
         if (out?.usageTokens != null) this.log.reconcileQuota(p.id, out.usageTokens - step.estimatedTokens);
         this.log.append(taskId, 'model.responded', { provider: p.id, usageTokens: out?.usageTokens ?? null });
-        return { ...out, providerId: p.id };
+        return { ...out, providerId: p.id, classification: step };
       } catch (err) {
         if (!FALLBACK_CODES.has(err.code)) throw err;
         lastErr = err;
+        // Malformed output escalates: the retry walks up the chain to
+        // the next (stronger, for routine chains) eligible model from
+        // the checkpoint. Simple rule, bounded by maxFallbacks.
+        if (err.code === 'malformed_output')
+          this.log.append(taskId, 'model.escalated', { reason: err.code, provider: p.id,
+            taskType: step.taskType, checkpoint: this.lastCheckpoint(taskId)?.id ?? null, attempt });
         // Refund only when no work could have been billed. Timeout and
         // malformed output may have burned tokens: reservation stands.
         if (reserved && (err.code === 'rate_limited' || err.code === 'quota_exhausted' || err.code === 'provider_unavailable'))
@@ -235,7 +299,7 @@ export class Kernel {
         if (['timeout', 'malformed_output', 'provider_unavailable'].includes(err.code))
           this.log.setCooldown(p.id, err.retryAfterMs ?? 30_000);
         const cp = this.lastCheckpoint(taskId);
-        this.log.append(taskId, 'model.fallback', { from: p.id, reason: err.code, checkpoint: cp?.id ?? null, attempt });
+        this.log.append(taskId, 'model.fallback', { from: p.id, reason: err.code, taskType: step.taskType, chainPosition: chosen.chainPosition, checkpoint: cp?.id ?? null, attempt });
       }
     }
     throw new KernelError('fallback_exhausted', 'Fallback budget exhausted; state preserved at checkpoint', { cause: lastErr?.code });
