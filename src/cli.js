@@ -1,15 +1,16 @@
 #!/usr/bin/env node
 // demo: fake provider rate-limits, kernel falls back, fixes planted defect.
-// live: real acceptance against examples/synthetic. Needs GROQ_API_KEY in
-// the environment (NVIDIA_API_KEY optional, adds Nemotron as fallback pool
-// member). Keys are never printed or logged. $0 free tiers only.
+// live: real acceptance against examples/synthetic. Pool = whichever of
+// GEMINI_API_KEY / GROQ_API_KEY / NVIDIA_API_KEY exist in the environment;
+// no default model, kernel selection decides per step. Keys are never
+// printed or logged. $0 free tiers only.
 import { cpSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Kernel, EventLog } from './kernel.js';
 import { Tools } from './tools.js';
-import { FakeProvider, GroqProvider, NemotronProvider, GROQ_GPT_OSS_120B, NVIDIA_NEMOTRON } from './providers.js';
+import { FakeProvider, livePool, GROQ_GPT_OSS_120B, NVIDIA_NEMOTRON } from './providers.js';
 import { runTask } from './agent.js';
 
 const GOAL = 'Fix POST /tasks validation in src/tasks.js so empty and whitespace-only titles are rejected with status 400; existing tests must pass.';
@@ -40,14 +41,15 @@ if (mode === 'demo') {
   const { ok, ledger } = await runTask(kernel, new Tools(work), [groq, nemotron], { goal: GOAL });
   report(ok, ledger, 'DEMO PASS: fallback + checkpoint restart + planted defect fixed + tests green.');
 } else if (mode === 'live') {
-  if (!process.env.GROQ_API_KEY) {
-    console.error('live mode needs GROQ_API_KEY set in the environment (free Groq tier).');
-    console.error('Optional: NVIDIA_API_KEY adds Nemotron to the fallback pool; GROQ_MODEL / NVIDIA_MODEL override models.');
-    console.error('Example: GROQ_API_KEY=... npm run live');
+  const adapters = livePool();
+  if (!adapters.length) {
+    console.error('live mode needs at least one provider key in the environment:');
+    console.error('  GEMINI_API_KEY  Google Gemini free tier (Flash-Lite + Flash)');
+    console.error('  GROQ_API_KEY    Groq free tier (GPT-OSS 120B)');
+    console.error('  NVIDIA_API_KEY  NVIDIA Nemotron (config only, trial terms)');
+    console.error('Example: GEMINI_API_KEY=... npm run live');
     process.exit(2);
   }
-  const adapters = [new GroqProvider()];
-  if (process.env.NVIDIA_API_KEY) adapters.push(new NemotronProvider());
   const work = freshWork('live');
   console.log(`Live acceptance: synthetic target copied to ${work}`);
   console.log(`Pool: ${adapters.map(a => `${a.descriptor.id} (${a.model})`).join(', ')} — no default; kernel selects per step.`);

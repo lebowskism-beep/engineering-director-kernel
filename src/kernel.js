@@ -105,7 +105,9 @@ export class EventLog {
 /**
  * Provider descriptor:
  * { id, family, free:true, dataClasses:['public','private','sensitive'],
- *   tools:bool, structured:bool, contextTokens, dailyTokenLimit, quality:{taskType:0..1} }
+ *   tools:bool, structured:bool, contextTokens, dailyTokenLimit,
+ *   quality:{taskType:0..1}, limits?:{rpm,rpd,tpm,tpd} (documentary;
+ *   only dailyTokenLimit + cooldown are enforced) }
  * No default model. No proven-model/benchmark gate: unknown quality = neutral.
  */
 export function selectProvider(providers, step, log, currentProviderId = null) {
@@ -123,7 +125,14 @@ export function selectProvider(providers, step, log, currentProviderId = null) {
     if (p.dailyTokenLimit != null && q.reserved + step.estimatedTokens > p.dailyTokenLimit) fail.push('quota');
     if (fail.length) { reasons.push({ provider: p.id, eligible: false, fail }); continue; }
     const quality = p.quality?.[step.taskType] ?? 0.5; // neutral prior, never exclusion
-    const headroom = p.dailyTokenLimit ? 1 - (q.reserved / p.dailyTokenLimit) : 0.5;
+    // Headroom = fraction of daily budget left, scaled by log capacity:
+    // a provider with 25x the daily budget has more real headroom than a
+    // scarce one even when both are untouched, so routine steps naturally
+    // favor high-volume pool members and preserve scarce ones. Unknown
+    // budget = neutral 0.5, never assumed infinite.
+    const headroom = p.dailyTokenLimit
+      ? (1 - q.reserved / p.dailyTokenLimit) * Math.min(1, Math.log10(p.dailyTokenLimit) / 6)
+      : 0.5;
     const contextFit = Math.min(1, p.contextTokens / Math.max(1, step.contextTokens * 2));
     const diversity = step.taskType === 'review' && step.authorFamily && p.family !== step.authorFamily ? 0.1 : 0;
     const stickiness = p.id === currentProviderId ? 0.05 : 0;

@@ -5,16 +5,38 @@
 // the environment at call time; never logged, never in the ledger.
 import { RateLimitError, TimeoutError, MalformedOutputError, KernelError } from './kernel.js';
 
+// Free-tier limits are Dec 2026 approximations, for quota mapping only.
+// The kernel tracks daily tokens + cooldown; RPM/TPM are not tracked
+// proactively (a 429 triggers cooldown + fallback). Where a provider caps
+// requests/day but not tokens/day, dailyTokenLimit is the *effective*
+// budget: RPD x ~2k tokens per typical step, so the daily gate and the
+// headroom score both respect the request cap approximately.
+export const GEMINI_FLASH_LITE = {
+  id: 'google/gemini-3.5-flash-lite', family: 'gemini', free: true,
+  // Gemini free tier may train on submitted data: public/synthetic only,
+  // never private or sensitive.
+  dataClasses: ['public'], tools: true, structured: true,
+  contextTokens: 1_048_576, dailyTokenLimit: 1_000_000, quality: {},
+  limits: { rpm: 15, rpd: 500, tpm: 250_000, tpd: null },
+};
+export const GEMINI_FLASH = {
+  id: 'google/gemini-3.8-flash', family: 'gemini', free: true,
+  dataClasses: ['public'], tools: true, structured: true, // see privacy note above
+  contextTokens: 1_048_576, dailyTokenLimit: 40_000, quality: {}, // 20 RPD: scarce, preserve for hard steps
+  limits: { rpm: 5, rpd: 20, tpm: 250_000, tpd: null },
+};
 export const GROQ_GPT_OSS_120B = {
   id: 'groq/gpt-oss-120b', family: 'gpt-oss', free: true,
   dataClasses: ['public', 'private', 'sensitive'], tools: true, structured: true,
   contextTokens: 131_072, dailyTokenLimit: 200_000, quality: {},
+  limits: { rpm: 10, rpd: 100, tpm: 8_000, tpd: 200_000 },
 };
 export const NVIDIA_NEMOTRON = {
   id: 'nvidia/nemotron-3.5-lightning', family: 'nemotron', free: true,
   // NVIDIA trial terms: internal evaluation only — never sensitive data.
   dataClasses: ['public', 'private'], tools: true, structured: true,
   contextTokens: 131_072, dailyTokenLimit: null, quality: {},
+  limits: { rpm: null, rpd: null, tpm: null, tpd: null }, // not confirmed
 };
 
 /** Scripted provider for deterministic tests and the demo. */
@@ -90,4 +112,37 @@ export class NemotronProvider extends OpenAICompatibleProvider {
       baseUrl: process.env.NVIDIA_BASE_URL ?? 'https://integrate.api.nvidia.com/v1',
       model: process.env.NVIDIA_MODEL ?? 'nvidia/nemotron-3.5-lightning', ...opts });
   }
+}
+// Gemini via Google's OpenAI-compatible endpoint. The base URL ends in
+// /openai/ — the adapter strips trailing slashes before appending
+// /chat/completions, so no double slash. Env: GEMINI_BASE_URL,
+// GEMINI_LITE_MODEL / GEMINI_MODEL; key: GEMINI_API_KEY (both models).
+const GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/openai/';
+export class GeminiFlashLiteProvider extends OpenAICompatibleProvider {
+  constructor(opts = {}) {
+    super({ descriptor: GEMINI_FLASH_LITE, apiKeyEnv: 'GEMINI_API_KEY',
+      baseUrl: process.env.GEMINI_BASE_URL ?? GEMINI_BASE_URL,
+      model: process.env.GEMINI_LITE_MODEL ?? 'gemini-3.5-flash-lite', ...opts });
+  }
+}
+export class GeminiFlashProvider extends OpenAICompatibleProvider {
+  constructor(opts = {}) {
+    super({ descriptor: GEMINI_FLASH, apiKeyEnv: 'GEMINI_API_KEY',
+      baseUrl: process.env.GEMINI_BASE_URL ?? GEMINI_BASE_URL,
+      model: process.env.GEMINI_MODEL ?? 'gemini-3.8-flash', ...opts });
+  }
+}
+
+/**
+ * Live pool = whichever keys exist in env. No default model: membership
+ * only; kernel selection scoring decides per step. Presence is checked
+ * against `env`; adapters still read the key from process.env at call
+ * time, so in the CLI (env === process.env) they agree.
+ */
+export function livePool(env = process.env) {
+  const adapters = [];
+  if (env.GEMINI_API_KEY) adapters.push(new GeminiFlashLiteProvider(), new GeminiFlashProvider());
+  if (env.GROQ_API_KEY) adapters.push(new GroqProvider());
+  if (env.NVIDIA_API_KEY) adapters.push(new NemotronProvider());
+  return adapters;
 }

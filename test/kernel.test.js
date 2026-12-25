@@ -7,7 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { Kernel, EventLog, selectProvider } from '../src/kernel.js';
 import { Tools } from '../src/tools.js';
-import { FakeProvider, GroqProvider, NemotronProvider, GROQ_GPT_OSS_120B, NVIDIA_NEMOTRON } from '../src/providers.js';
+import { FakeProvider, GroqProvider, NemotronProvider, GeminiFlashLiteProvider, GeminiFlashProvider,
+  livePool, GEMINI_FLASH_LITE, GEMINI_FLASH, GROQ_GPT_OSS_120B, NVIDIA_NEMOTRON } from '../src/providers.js';
 import { runTask } from '../src/agent.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -249,9 +250,84 @@ test('adapter error mapping: 429, auth, 5xx, malformed body, missing key', async
     .call({ system: 's', prompt: 'p' }), (e) => e.code === 'missing_credentials' && /GROQ_API_KEY/.test(e.message));
 });
 
-test('cli live mode fails cleanly without GROQ_API_KEY', () => {
-  const env = { ...process.env }; delete env.GROQ_API_KEY; delete env.NVIDIA_API_KEY;
+test('cli live mode fails cleanly with no provider keys', () => {
+  const env = { ...process.env };
+  delete env.GEMINI_API_KEY; delete env.GROQ_API_KEY; delete env.NVIDIA_API_KEY;
   const r = spawnSync(process.execPath, [join(here, '../src/cli.js'), 'live'], { env, encoding: 'utf8' });
   assert.equal(r.status, 2);
-  assert.match(r.stderr, /GROQ_API_KEY/);
+  for (const v of ['GEMINI_API_KEY', 'GROQ_API_KEY', 'NVIDIA_API_KEY']) assert.match(r.stderr, new RegExp(v));
+});
+
+// --- Gemini primary pool member ---------------------------------------
+test('gemini adapters are pure config; trailing slash handled', async () => {
+  const seen = [];
+  const fetchFn = async (url, opts) => {
+    seen.push({ url, auth: opts.headers.authorization, body: JSON.parse(opts.body) });
+    return { ok: true, status: 200, headers: new Headers(),
+      json: async () => ({ choices: [{ message: { content: '{"tool":"done","args":{}}' } }], usage: { total_tokens: 7 } }) };
+  };
+  process.env.GEMINI_API_KEY = 'test-gemini-key';
+  try {
+    await new GeminiFlashLiteProvider({ fetchFn }).call({ system: 's', prompt: 'p' });
+    await new GeminiFlashProvider({ fetchFn }).call({ system: 's', prompt: 'p' });
+    // Base URL ends /openai/ — exactly one slash before chat/completions.
+    assert.equal(seen[0].url, 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions');
+    assert.equal(seen[1].url, seen[0].url);
+    assert.equal(seen[0].body.model, 'gemini-3.5-flash-lite');
+    assert.equal(seen[1].body.model, 'gemini-3.8-flash');
+    assert.equal(seen[0].auth, 'Bearer test-gemini-key');
+    // Env overrides for base URL (trailing slashes) and models.
+    process.env.GEMINI_BASE_URL = 'https://example.test/v1///';
+    process.env.GEMINI_LITE_MODEL = 'custom-lite'; process.env.GEMINI_MODEL = 'custom-flash';
+    await new GeminiFlashLiteProvider({ fetchFn }).call({ system: 's', prompt: 'p' });
+    await new GeminiFlashProvider({ fetchFn }).call({ system: 's', prompt: 'p' });
+    assert.equal(seen[2].url, 'https://example.test/v1/chat/completions');
+    assert.equal(seen[2].body.model, 'custom-lite');
+    assert.equal(seen[3].body.model, 'custom-flash');
+  } finally {
+    delete process.env.GEMINI_API_KEY; delete process.env.GEMINI_BASE_URL;
+    delete process.env.GEMINI_LITE_MODEL; delete process.env.GEMINI_MODEL;
+  }
+  await assert.rejects(new GeminiFlashLiteProvider({ fetchFn: async () => { throw new Error('must not fetch'); } })
+    .call({ system: 's', prompt: 'p' }), (e) => e.code === 'missing_credentials' && /GEMINI_API_KEY/.test(e.message));
+});
+
+test('privacy gate: gemini free tier is public/synthetic only', () => {
+  const pool = [GEMINI_FLASH_LITE, GEMINI_FLASH, GROQ_GPT_OSS_120B, NVIDIA_NEMOTRON];
+  for (const dataClass of ['private', 'sensitive']) {
+    const { chosen, reasons } = selectProvider(pool, { ...step, dataClass }, new EventLog());
+    assert.ok(!chosen.provider.id.startsWith('google/'), `${dataClass} must never select Gemini`);
+    for (const id of [GEMINI_FLASH_LITE.id, GEMINI_FLASH.id])
+      assert.ok(reasons.find(r => r.provider === id).fail.includes('data_class'));
+  }
+  // Sensitive: Groq is the only eligible member of the whole pool.
+  const { ranked } = selectProvider(pool, { ...step, dataClass: 'sensitive' }, new EventLog());
+  assert.deepEqual(ranked.map(r => r.provider.id), [GROQ_GPT_OSS_120B.id]);
+});
+
+test('selection favors flash-lite for routine steps, preserves scarce flash', () => {
+  const pool = [GEMINI_FLASH, GROQ_GPT_OSS_120B, NVIDIA_NEMOTRON, GEMINI_FLASH_LITE];
+  const log = new EventLog();
+  const { chosen, ranked } = selectProvider(pool, step, log);
+  assert.equal(chosen.provider.id, GEMINI_FLASH_LITE.id);
+  // Scarce Flash (20 RPD) ranks below Groq fallback, not second.
+  assert.deepEqual(ranked.map(r => r.provider.id),
+    [GEMINI_FLASH_LITE.id, GROQ_GPT_OSS_120B.id, GEMINI_FLASH.id, NVIDIA_NEMOTRON.id]);
+  // After a day of routine Lite use, headroom still keeps Lite first
+  // until its effective budget is genuinely dented.
+  log.reserveQuota(GEMINI_FLASH_LITE.id, 100_000, GEMINI_FLASH_LITE.dailyTokenLimit);
+  assert.equal(selectProvider(pool, step, log).chosen.provider.id, GEMINI_FLASH_LITE.id);
+  // Descriptor limits map: effective daily budget = RPD x ~2k tokens.
+  assert.equal(GEMINI_FLASH_LITE.dailyTokenLimit, GEMINI_FLASH_LITE.limits.rpd * 2000);
+  assert.equal(GEMINI_FLASH.dailyTokenLimit, GEMINI_FLASH.limits.rpd * 2000);
+  assert.equal(GROQ_GPT_OSS_120B.dailyTokenLimit, GROQ_GPT_OSS_120B.limits.tpd);
+});
+
+test('live pool = whichever keys exist, no default model', () => {
+  const ids = (env) => livePool(env).map(a => a.descriptor.id);
+  assert.deepEqual(ids({}), []);
+  assert.deepEqual(ids({ GEMINI_API_KEY: 'x' }), [GEMINI_FLASH_LITE.id, GEMINI_FLASH.id]);
+  assert.deepEqual(ids({ GROQ_API_KEY: 'x' }), [GROQ_GPT_OSS_120B.id]);
+  assert.deepEqual(ids({ GEMINI_API_KEY: 'x', GROQ_API_KEY: 'x', NVIDIA_API_KEY: 'x' }),
+    [GEMINI_FLASH_LITE.id, GEMINI_FLASH.id, GROQ_GPT_OSS_120B.id, NVIDIA_NEMOTRON.id]);
 });
