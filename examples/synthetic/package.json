@@ -1,0 +1,8 @@
+{
+  "name": "synthetic-tasks",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/tasks.test.js"
+  }
+}

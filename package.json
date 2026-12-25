@@ -1,0 +1,14 @@
+{
+  "description": "Autodev kernel: durable checkpoints, idempotent steps, quota-aware provider selection with fallback, evidence ledger. $0 by design.",
+  "engines": {
+    "node": ">=22.5"
+  },
+  "name": "engineering-director-kernel",
+  "private": true,
+  "scripts": {
+    "demo": "node src/cli.js demo",
+    "test": "node --test test/kernel.test.js"
+  },
+  "type": "module",
+  "version": "0.1.0"
+}
