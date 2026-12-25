@@ -7,6 +7,7 @@
   "private": true,
   "scripts": {
     "demo": "node src/cli.js demo",
+    "live": "node src/cli.js live",
     "test": "node --test test/kernel.test.js"
   },
   "type": "module",

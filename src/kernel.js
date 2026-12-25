@@ -18,6 +18,21 @@ export class RateLimitError extends KernelError {
     this.providerId = providerId; this.retryAfterMs = retryAfterMs;
   }
 }
+export class TimeoutError extends KernelError {
+  constructor(providerId, timeoutMs) {
+    super('timeout', `Provider ${providerId} timed out after ${timeoutMs}ms`);
+    this.providerId = providerId; this.timeoutMs = timeoutMs;
+  }
+}
+export class MalformedOutputError extends KernelError {
+  constructor(providerId, detail = 'unparseable model output') {
+    super('malformed_output', `Provider ${providerId}: ${detail}`);
+    this.providerId = providerId;
+  }
+}
+// Errors where another eligible provider may succeed. Anything else
+// (auth, config, tool misuse) stops cleanly at the checkpoint.
+export const FALLBACK_CODES = new Set(['rate_limited', 'timeout', 'malformed_output', 'quota_exhausted', 'provider_unavailable']);
 
 /** Append-only event log + derived state, in SQLite. The ledger is the truth. */
 export class EventLog {
@@ -76,6 +91,13 @@ export class EventLog {
   setCooldown(providerId, ms) {
     this.quotaRow(providerId);
     this.db.prepare('UPDATE quota SET cooldown_until=? WHERE provider_id=?').run(Date.now() + ms, providerId);
+  }
+  /** Provider reported its quota gone: make selection see it that way. */
+  exhaustQuota(providerId, dailyLimit) {
+    this.quotaRow(providerId);
+    if (dailyLimit != null)
+      this.db.prepare('UPDATE quota SET reserved=MAX(reserved,?) WHERE provider_id=?').run(dailyLimit, providerId);
+    else this.setCooldown(providerId, 60 * 60_000);
   }
   close() { this.db.close(); }
 }
@@ -156,39 +178,58 @@ export class Kernel {
     }
   }
   /**
-   * Ask a model for one step, with selection, quota reservation, and
-   * rate-limit fallback: cool the provider down, pick the next eligible one
-   * by the same scoring, restart from the last verified checkpoint.
-   * `call(provider)` performs the actual provider request.
+   * Ask a model for one step, with selection, quota reservation, timeout,
+   * output validation, and fallback: on a transient provider failure
+   * (rate limit, timeout, malformed output, quota gone, provider down)
+   * pick the next eligible provider by the same scoring and restart from
+   * the last verified checkpoint. A provider is never retried within one
+   * step. `call(provider, {signal})` performs the request;
+   * `validate(out)` returning false marks the output malformed.
    */
-  async modelStep(taskId, step, call) {
-    let current = null;
+  async modelStep(taskId, step, call, validate = null) {
+    const tried = new Set(); let lastErr = null;
     for (let attempt = 0; attempt <= this.maxFallbacks; attempt++) {
-      const { chosen, reasons } = selectProvider(this.providers, step, this.log, current);
+      const pool = this.providers.filter(p => !tried.has(p.id));
+      const { chosen, reasons } = selectProvider(pool, step, this.log, null);
       if (!chosen) {
-        this.log.append(taskId, 'model.no_eligible_provider', { step: step.taskType, reasons });
+        this.log.append(taskId, 'model.no_eligible_provider', { step: step.taskType, reasons, tried: [...tried] });
+        if (lastErr) throw new KernelError('fallback_exhausted',
+          `All eligible providers failed (${lastErr.code}); state preserved at checkpoint`, { reasons, cause: lastErr.code });
         throw new KernelError('no_eligible_provider', 'No eligible free provider; state preserved at checkpoint', { reasons });
       }
-      const p = chosen.provider; current = p.id;
+      const p = chosen.provider; tried.add(p.id);
       this.log.append(taskId, 'model.selected', { provider: p.id, score: chosen.score, breakdown: chosen.breakdown, attempt });
-      this.log.reserveQuota(p.id, step.estimatedTokens, p.dailyTokenLimit);
+      let reserved = false;
       try {
-        const out = await call(p);
+        this.log.reserveQuota(p.id, step.estimatedTokens, p.dailyTokenLimit); reserved = true;
+        const timeoutMs = step.timeoutMs ?? 60_000;
+        const signal = AbortSignal.timeout(timeoutMs);
+        const pending = Promise.resolve().then(() => call(p, { signal }));
+        pending.catch(() => {}); // a timed-out call may still settle later
+        const out = await Promise.race([pending, new Promise((_, reject) =>
+          signal.addEventListener('abort', () => reject(new TimeoutError(p.id, timeoutMs)), { once: true }))]);
+        if (validate && !validate(out)) throw new MalformedOutputError(p.id, 'output failed validation');
         if (out?.usageTokens != null) this.log.reconcileQuota(p.id, out.usageTokens - step.estimatedTokens);
         this.log.append(taskId, 'model.responded', { provider: p.id, usageTokens: out?.usageTokens ?? null });
         return { ...out, providerId: p.id };
       } catch (err) {
-        if (err.code === 'rate_limited') {
-          this.log.reconcileQuota(p.id, -step.estimatedTokens); // refund: no work was done
-          this.log.setCooldown(p.id, err.retryAfterMs ?? 60_000);
-          const cp = this.lastCheckpoint(taskId);
-          this.log.append(taskId, 'model.fallback', { from: p.id, reason: 'rate_limited', checkpoint: cp?.id ?? null, attempt });
-          continue;
-        }
-        throw err;
+        if (!FALLBACK_CODES.has(err.code)) throw err;
+        lastErr = err;
+        // Refund only when no work could have been billed. Timeout and
+        // malformed output may have burned tokens: reservation stands.
+        if (reserved && (err.code === 'rate_limited' || err.code === 'quota_exhausted' || err.code === 'provider_unavailable'))
+          this.log.reconcileQuota(p.id, -step.estimatedTokens);
+        if (err.code === 'rate_limited') this.log.setCooldown(p.id, err.retryAfterMs ?? 60_000);
+        if (err.code === 'quota_exhausted') this.log.exhaustQuota(p.id, p.dailyTokenLimit);
+        // Health gate: don't immediately reselect a provider that just
+        // timed out, garbled, or went down on the very next step.
+        if (['timeout', 'malformed_output', 'provider_unavailable'].includes(err.code))
+          this.log.setCooldown(p.id, err.retryAfterMs ?? 30_000);
+        const cp = this.lastCheckpoint(taskId);
+        this.log.append(taskId, 'model.fallback', { from: p.id, reason: err.code, checkpoint: cp?.id ?? null, attempt });
       }
     }
-    throw new KernelError('fallback_exhausted', 'All eligible providers rate limited; state preserved at checkpoint');
+    throw new KernelError('fallback_exhausted', 'Fallback budget exhausted; state preserved at checkpoint', { cause: lastErr?.code });
   }
   ledger(taskId) { return this.log.events(taskId); }
 }
