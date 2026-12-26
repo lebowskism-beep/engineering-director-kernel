@@ -866,7 +866,72 @@ test('efficiency: dedupe cached reads + queued salvaged dupes dropped', async ()
   assert.equal(proposed.length, 2); // bundled dupe never proposed/executed
   assert.ok(res.ledger.some(e => e.type === 'action.deduped' && e.payload.source === 'queue'));
   assert.ok(res.ledger.some(e => e.type === 'action.deduped' && e.payload.source === 'cache'));
-  assert.match(prompts.at(-1), /cached from step 0/);
+  // Queue dupe (1) + cache-served repeat (2) = hard loop correction.
+  assert.match(prompts.at(-1), /HARD LOOP CORRECTION/);
+});
+
+test('efficiency: cache-served repeats escalate — hard correction at 2, loop stop at 3', async () => {
+  const work = delegateWork();
+  const read = { action: { tool: 'read_file', args: { path: 'a.js' } } };
+  const fake = new FakeProvider(GROQ_GPT_OSS_120B, [
+    read, // real read, cached
+    read, // deduped repeat 1: cached observation
+    read, // deduped repeat 2: hard correction + debug escalation
+    read, // deduped repeat 3: clean loop stop
+    { action: { tool: 'done' } },
+  ]);
+  const prompts = capturePrompts(fake);
+  const kernel = new Kernel({ providers: [fake.descriptor] });
+  const res = await runTask(kernel, new Tools(work), [fake], { goal: 'read a.js', maxSteps: 8 });
+  assert.equal(res.ok, false); assert.equal(res.loopDetected, true);
+  assert.equal(fake.calls, 4); // stopped instead of re-reading for 8 steps
+  const deduped = res.ledger.filter(e => e.type === 'action.deduped' && e.payload.source === 'cache');
+  assert.deepEqual(deduped.map(e => e.payload.repeats), [1, 2, 3]);
+  assert.ok(res.ledger.some(e => e.type === 'action.loop_detected' &&
+    e.payload.source === 'cache' && e.payload.repeats === 2));
+  assert.ok(res.ledger.some(e => e.type === 'task.loop_stopped' &&
+    e.payload.source === 'cache' && e.payload.dedupedRepeats === 3));
+  assert.match(prompts[2], /cached from step 0/); // repeat 1 still gets content
+  assert.match(prompts[3], /HARD LOOP CORRECTION/); // repeat 2 escalates
+  assert.match(prompts[3], /STOP re-reading/);
+});
+
+test('repair: reasoning-only reply demands immediate JSON with raised max_tokens', async () => {
+  const work = syntheticWork();
+  const fake = new FakeProvider(GROQ_GPT_OSS_120B, [
+    { reasoningOnly: true, reasoning: 'long internal monologue…' },
+    { action: FIX },
+    { action: { tool: 'done' } },
+  ]);
+  const kernel = new Kernel({ providers: [fake.descriptor] });
+  const { ok, ledger } = await runTask(kernel, new Tools(work), [fake], { goal: 'Reject empty titles' });
+  assert.equal(ok, true);
+  assert.equal(fake.calls, 3); // reasoning-only + repair + done; no fallback
+  const repair = ledger.find(e => e.type === 'model.repair_requested');
+  assert.equal(repair.payload.reason, 'reasoning_only');
+  assert.match(fake.requests[1].req.prompt, /spent its budget reasoning/);
+  assert.match(fake.requests[1].req.prompt, /output the JSON action immediately/);
+  assert.equal(fake.requests[1].req.maxTokens, 8192); // raised for repair
+  assert.ok(!ledger.some(e => e.type === 'model.fallback'));
+});
+
+test('adapter: empty content + reasoning is reasoningOnly; max_tokens sent', async () => {
+  process.env.GROQ_API_KEY = 'test-key-not-real';
+  try {
+    let body;
+    const fetchFn = async (url, opts) => {
+      body = JSON.parse(opts.body);
+      return { ok: true, status: 200, headers: new Headers(), json: async () => ({
+        choices: [{ message: { content: null, reasoning_content: 'thinking…' }, finish_reason: 'length' }],
+        usage: { total_tokens: 512 } }) };
+    };
+    const out = await new GroqProvider({ fetchFn })
+      .call({ system: 's', prompt: 'p', maxTokens: 8192 });
+    assert.equal(out.reasoningOnly, true);
+    assert.equal(out.text, '');
+    assert.equal(out.usageTokens, 512);
+    assert.equal(body.max_tokens, 8192);
+  } finally { delete process.env.GROQ_API_KEY; }
 });
 
 test('efficiency: observation trimming + history compaction cut prompt size', () => {

@@ -121,6 +121,7 @@ async function runTaskInner(kernel, tools, adapters, { goal, dataClass = 'public
   let failures = 0, pendingDebug = false, reviews = 0, usageTokens = 0;
   let modelCalls = 0, warned70 = false, packet = null, changeCount = 0, lastTest = null;
   const seenActions = new Map(); // actionKey -> count (loop detection)
+  const dedupedRepeats = new Map(); // actionKey -> deduped/cache-served repeats
   const failedAnchors = new Map(); // path+find -> count
   const obsCache = new Map(); // read/search actionKey -> {step, text} (dedupe)
   const budgetStop = (i) => {
@@ -210,13 +211,24 @@ async function runTaskInner(kernel, tools, adapters, { goal, dataClass = 'public
         const first = await byId.get(p.id).call({ system, prompt }, opts);
         const salvaged = parseActions(first);
         if (salvaged.length) return { ...first, actions: salvaged };
+        // Reasoning models can burn the whole budget thinking and return
+        // empty content: that is malformed, but repairable — demand the
+        // JSON immediately with minimal reasoning, and raise max_tokens
+        // so content has room after whatever thinking still happens.
+        const reasoningOnly = first?.reasoningOnly === true ||
+          (!String(first?.text ?? '').trim() && Boolean(first?.reasoning));
         kernel.log.append(taskId, 'model.repair_requested', { provider: p.id,
+          reason: reasoningOnly ? 'reasoning_only' : 'no_action',
           original: clip(String(first?.text ?? ''), 500) });
         const repairPrompt = `${prompt}\n\nYour last reply had no valid action. ` +
+          (reasoningOnly
+            ? 'It spent its budget reasoning and produced no content. Do NOT reason at length this time — keep thinking minimal and output the JSON action immediately as your first tokens. '
+            : 'Keep reasoning minimal and output the JSON action immediately. ') +
           'Reply with exactly one JSON action, no prose: {"tool":"...","args":{...}}\n' +
           `${schemaHint()}\nYour last reply (truncated): ${clip(String(first?.text ?? ''), 1000)}`;
         modelCalls++;
-        const second = await byId.get(p.id).call({ system, prompt: repairPrompt }, opts);
+        const second = await byId.get(p.id).call(
+          { system, prompt: repairPrompt, maxTokens: reasoningOnly ? 8192 : 4096 }, opts);
         const usage = (first?.usageTokens ?? 0) + (second?.usageTokens ?? 0);
         return { ...second, actions: parseActions(second),
           usageTokens: usage || second?.usageTokens };
@@ -237,7 +249,20 @@ async function runTaskInner(kernel, tools, adapters, { goal, dataClass = 'public
       let deduped = 0;
       for (const a of out.actions.slice(1)) {
         const k = actionKey(a);
-        if ((a.tool === 'read_file' || a.tool === 'search') && (queuedKeys.has(k) || obsCache.has(k))) { deduped++; continue; }
+        if ((a.tool === 'read_file' || a.tool === 'search') && (queuedKeys.has(k) || obsCache.has(k))) {
+          deduped++;
+          // Queue dedupes cost no call, but they still count toward the
+          // loop counter: a model bundling the same read repeatedly is
+          // looping, and its next cache-served repeat must escalate.
+          const repeats = (dedupedRepeats.get(k) ?? 0) + 1;
+          dedupedRepeats.set(k, repeats);
+          if (repeats === 2) {
+            kernel.log.append(taskId, 'action.loop_detected', { tool: a.tool, source: 'queue', repeats });
+            failures++; pendingDebug = true;
+            history.push(`HARD LOOP CORRECTION: you keep proposing ${a.tool} ${JSON.stringify(a.args)} — it is already done/cached and repeating it changes nothing. Do a DIFFERENT next step (patch, test, or done), do not re-read.`);
+          }
+          continue;
+        }
         queuedKeys.add(k); queue.push({ action: a, providerId });
       }
       if (deduped) kernel.log.append(taskId, 'action.deduped', { count: deduped, source: 'queue' });
@@ -264,16 +289,35 @@ async function runTaskInner(kernel, tools, adapters, { goal, dataClass = 'public
     }
 
     // Loop detection + dedupe. Identical read/search: cached observation,
-    // no re-execution. Identical other action: correction once, clean
-    // stop on the third repeat. apply_patch is exempt here — failed
-    // anchors get their own counter below (allow 2 tries, stop the 3rd).
+    // no re-execution — but each cache-served repeat still burned a model
+    // call to propose, so deduped repeats count toward loop escalation:
+    // 2nd deduped repeat -> hard correction + debug step, 3rd -> clean
+    // loop stop. (Live finding: re-reading the same files for 8 steps,
+    // dedupe free, loop never stopped.) Identical other action:
+    // correction once, clean stop on the third repeat. apply_patch is
+    // exempt here — failed anchors get their own counter below.
     const key = actionKey(action);
     const seen = seenActions.get(key) ?? 0;
     seenActions.set(key, seen + 1);
     if ((action.tool === 'read_file' || action.tool === 'search') && obsCache.has(key)) {
-      kernel.log.append(taskId, 'action.deduped', { tool: action.tool, source: 'cache', step: i });
-      history.push(`${action.tool} ${JSON.stringify(action.args)} -> (cached from step ${obsCache.get(key).step}, unchanged — you already have this, do the next step)\n${obsCache.get(key).text}`);
-      kernel.checkpoint(taskId, `after-step-${i}`, { tool: action.tool, deduped: true });
+      const repeats = (dedupedRepeats.get(key) ?? 0) + 1;
+      dedupedRepeats.set(key, repeats);
+      kernel.log.append(taskId, 'action.deduped', { tool: action.tool, source: 'cache', step: i, repeats });
+      if (repeats >= 3) {
+        kernel.log.append(taskId, 'task.loop_stopped', { tool: action.tool, source: 'cache', repeats, dedupedRepeats: repeats });
+        kernel.checkpoint(taskId, 'loop-stop', { tool: action.tool, deduped: true });
+        return { taskId, ok: false, loopDetected: true, usageTokens, modelCalls, filesRead,
+          summary: `Loop stopped: ${action.tool} ${JSON.stringify(action.args)} was cache-served ${repeats} times — each repeat burned a model call. Not burning more.`,
+          ledger: kernel.ledger(taskId) };
+      }
+      if (repeats === 2) {
+        kernel.log.append(taskId, 'action.loop_detected', { tool: action.tool, source: 'cache', repeats });
+        failures++; pendingDebug = true;
+        history.push(`HARD LOOP CORRECTION: you have now proposed ${action.tool} ${JSON.stringify(action.args)} ${seen + 1} times; the last ${repeats} were served from cache unchanged. STOP re-reading. You already have this content — your next action must be different: apply_patch, run_tests, or done.`);
+      } else {
+        history.push(`${action.tool} ${JSON.stringify(action.args)} -> (cached from step ${obsCache.get(key).step}, unchanged — you already have this, do the next step)\n${obsCache.get(key).text}`);
+      }
+      kernel.checkpoint(taskId, `after-step-${i}`, { tool: action.tool, deduped: true, repeats });
       continue;
     }
     if (action.tool === 'apply_patch' && (failedAnchors.get(key) ?? 0) >= 2) {

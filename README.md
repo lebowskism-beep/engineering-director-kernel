@@ -86,7 +86,9 @@ kernel daily budget is effective: RPD x ~2k tokens per typical step
   parser forgives prose/think tags/code fences and salvages every action
   in a bundled reply into an execution queue (no extra model calls). A
   reply with zero salvageable actions gets one repair re-ask to the same
-  provider before malformed-output fallback; invalid tool/args returns
+  provider before malformed-output fallback (empty content with
+  reasoning present counts as reasoning-only malformed: repair demands
+  immediate JSON with minimal reasoning and raised `max_tokens`); invalid tool/args returns
   specific schema feedback as a debug-step observation, never task death.
 
 ## Run it
@@ -157,7 +159,7 @@ demo/live modes print the feed with a `›` prefix.
 ## Efficiency: fewer failed runs, fewer burned calls
 
 Deterministic layer (`src/efficiency.js` + agent loop), measured with
-scripted fake providers (54 tests):
+scripted fake providers (57 tests):
 
 - **Repo-map packet** (first prompt only, capped 4k chars): file tree,
   test command, goal-keyword snippets, named-file contents. The model
@@ -170,7 +172,10 @@ scripted fake providers (54 tests):
   calls instead of burning the whole step budget.
 - **Dedupe**: identical read/search served from cache (invalidated on
   patch); duplicate salvaged actions in a bundled reply dropped before
-  execution — zero steps, zero calls.
+  execution — zero steps, zero calls. But deduped repeats still count
+  toward loop detection (each cache-served repeat burned a model call
+  to propose): 2nd deduped repeat → hard correction + debug step,
+  3rd → clean loop stop.
 - **Trimming + compaction**: observations head/tail-trimmed with line
   numbers (≤3k chars), search capped at 30 hits, history older than
   the last 2 steps compacted to one line each — prompt tokens stop

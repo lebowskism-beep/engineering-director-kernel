@@ -43,11 +43,13 @@ export const NVIDIA_NEMOTRON = {
 
 /** Scripted provider for deterministic tests and the demo. */
 export class FakeProvider {
-  constructor(descriptor, script) { this.descriptor = descriptor; this.script = [...script]; this.calls = 0; }
-  async call() {
-    this.calls++;
+  constructor(descriptor, script) { this.descriptor = descriptor; this.script = [...script]; this.calls = 0; this.requests = []; }
+  async call(req = {}, opts = {}) {
+    this.calls++; this.requests.push({ req, opts });
     const next = this.script.shift();
     if (!next) throw new KernelError('fake_exhausted', 'FakeProvider script exhausted');
+    if (next.reasoningOnly) return { text: '', reasoningOnly: true,
+      reasoning: next.reasoning ?? 'thinking…', usageTokens: next.usageTokens ?? 100 };
     if (next.rateLimit) throw new RateLimitError(this.descriptor.id, next.retryAfterMs ?? 1000);
     if (next.timeout) throw new TimeoutError(this.descriptor.id, next.timeoutMs ?? 1000);
     if (next.hang) return new Promise(() => {}); // kernel timeout must fire
@@ -60,13 +62,14 @@ export class FakeProvider {
 
 /** Any OpenAI-compatible chat-completions endpoint, as pure config. */
 export class OpenAICompatibleProvider {
-  constructor({ descriptor, baseUrl, model, apiKeyEnv, fetchFn = fetch, timeoutMs = 60_000 }) {
+  constructor({ descriptor, baseUrl, model, apiKeyEnv, fetchFn = fetch, timeoutMs = 60_000, maxTokens = null }) {
     if (!descriptor || !baseUrl || !model || !apiKeyEnv)
       throw new KernelError('provider_config', 'descriptor, baseUrl, model, apiKeyEnv are required');
     this.descriptor = descriptor; this.baseUrl = baseUrl.replace(/\/+$/, '');
     this.model = model; this.apiKeyEnv = apiKeyEnv; this.fetchFn = fetchFn; this.timeoutMs = timeoutMs;
+    this.maxTokens = maxTokens;
   }
-  async call({ system, prompt }, { signal } = {}) {
+  async call({ system, prompt, maxTokens }, { signal } = {}) {
     const apiKey = process.env[this.apiKeyEnv];
     if (!apiKey) throw new KernelError('missing_credentials', `${this.apiKeyEnv} not set in environment`);
     const timeout = AbortSignal.timeout(this.timeoutMs);
@@ -75,7 +78,9 @@ export class OpenAICompatibleProvider {
       res = await this.fetchFn(`${this.baseUrl}/chat/completions`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
-        body: JSON.stringify({ model: this.model, messages: [{ role: 'system', content: system }, { role: 'user', content: prompt }] }),
+        body: JSON.stringify({ model: this.model,
+          ...((maxTokens ?? this.maxTokens) ? { max_tokens: maxTokens ?? this.maxTokens } : {}),
+          messages: [{ role: 'system', content: system }, { role: 'user', content: prompt }] }),
         signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       });
     } catch (err) {
@@ -93,8 +98,20 @@ export class OpenAICompatibleProvider {
     if (!res.ok) throw new KernelError('provider_error', `${this.descriptor.id} HTTP ${res.status}`);
     let data;
     try { data = await res.json(); } catch { throw new MalformedOutputError(this.descriptor.id, 'response was not JSON'); }
-    const text = data.choices?.[0]?.message?.content;
-    if (typeof text !== 'string') throw new MalformedOutputError(this.descriptor.id, 'response had no message content');
+    const choice = data.choices?.[0];
+    const text = choice?.message?.content;
+    const reasoning = choice?.message?.reasoning_content ?? choice?.message?.reasoning;
+    if (typeof text !== 'string' || !text.trim()) {
+      // Empty content with reasoning present (or truncated by length):
+      // the model thought but never answered. Surface it as
+      // reasoningOnly so the agent's repair re-ask can demand immediate
+      // JSON with a raised max_tokens, instead of dying as malformed
+      // fallback. Reasoning text itself is not returned/logged.
+      if ((typeof reasoning === 'string' && reasoning.trim()) || choice?.finish_reason === 'length')
+        return { text: '', reasoningOnly: true, finishReason: choice?.finish_reason ?? null,
+          usageTokens: data.usage?.total_tokens ?? null };
+      if (typeof text !== 'string') throw new MalformedOutputError(this.descriptor.id, 'response had no message content');
+    }
     return { text, usageTokens: data.usage?.total_tokens ?? null };
   }
 }
