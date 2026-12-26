@@ -55,6 +55,7 @@ excluded. Discovered models (below) merge into the same pool from
 | `reasoning` (reasoning-heavy, tool/function-calling, private/sensitive) | Groq GPT-OSS 120B → Flash → Flash-Lite → Nemotron | GPT-OSS 120B proven near o4-mini parity on core reasoning with strong tool use/function calling ([OpenAI, Introducing gpt-oss](https://openai.com/index/introducing-gpt-oss/)). Only sensitive-eligible member; privacy gate enforces it regardless of chain. |
 | `summarize` (summarization/classification, high-volume small steps) | Flash-Lite → Nemotron → Groq → Flash | Flash-Lite's proven volume/cost tier (500 RPD free); preserves scarce Flash/Groq budget. |
 | `review` | different family than the author first (Flash reviews GPT-OSS-authored, Groq reviews Gemini-authored), then chain fallback | Adversarial check shouldn't share the author's blind spots. |
+| `graphics` (aliases `design`/`ui`/`visual`: UI, CSS, canvas, visual polish) | Gemini 3.8 Flash → Nemotron → Groq → Flash-Lite | Flash is the pool's strongest visual+code model; Nemotron executes second. Every graphics step (not just planning) stays on this chain, and the agent prompt injects the house design system — near-black `#070a10`, green `#39ff7a`, cyan/amber/magenta, Space Grotesk + IBM Plex Mono, small stylized type, glass/hairline/glow, one scroll region, no overlays, beauty gate — distilled from `autodev-graphics-pack/DESIGN.md` + `PROMPTS.md`. Graphics parity = identical tokens/templates/gate Frink codes from; the model executes, taste is never improvised. |
 
 **Nemotron, honestly**: Lightning is the execution tier (30B MoE, 3B
 active) — the heavy coding numbers belong to its family: Nemotron 3.5
@@ -104,7 +105,7 @@ kernel daily budget is effective: RPD x ~2k tokens per typical step
 ## Run it
 
 ```sh
-npm test     # 68 tests: routing, gates, quota, fallback, discovery, e2e
+npm test     # 71 tests: routing, gates, quota, fallback, discovery, e2e
 npm run demo # Groq rate-limits -> Nemotron fallback -> planted defect fixed
 npm run live # real acceptance vs examples/synthetic; pool = whichever of
              # GEMINI_API_KEY / GROQ_API_KEY / NVIDIA_API_KEY are in env,

@@ -214,6 +214,12 @@ export const ROUTING = {
   reasoning: [GROQ, FLASH, LITE, NEMOTRON],
   // Summarization/classification: Flash-Lite's proven volume/cost role.
   summarize: [LITE, NEMOTRON, GROQ, FLASH],
+  // Graphics/UI/visual code: Flash first — strongest visual+code model
+  // in the pool for layout/CSS/canvas judgment; Nemotron executes the
+  // house design system (agent.js GRAPHICS_SYSTEM) second. Graphics
+  // parity = same tokens/templates/beauty gate Frink codes from
+  // (autodev-graphics-pack DESIGN.md/PROMPTS.md), model executes.
+  graphics: [FLASH, NEMOTRON, GROQ, LITE],
   // Review is author-relative; see reviewChain().
 };
 export function reviewChain(authorFamily) {
@@ -222,7 +228,7 @@ export function reviewChain(authorFamily) {
   if (authorFamily === 'nemotron') return [FLASH, GROQ, LITE, NEMOTRON];
   return [FLASH, GROQ, LITE, NEMOTRON];
 }
-const TASK_ALIASES = { implement: 'code', architect: 'plan', 'test-write': 'code', classify: 'summarize', compact: 'summarize' };
+const TASK_ALIASES = { implement: 'code', architect: 'plan', 'test-write': 'code', classify: 'summarize', compact: 'summarize', design: 'graphics', ui: 'graphics', visual: 'graphics' };
 
 /** Normalize a step's classification. Unknown data class defaults to
  *  sensitive (safest gate); unknown task type routes as routine. */

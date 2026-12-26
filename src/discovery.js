@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 
 export const QUARANTINE_SUCCESSES = 5;
 export const DATA_CLASSES = ['public', 'private', 'sensitive'];
-export const PROVEN_ROLES = ['execution', 'code', 'plan', 'debug', 'reasoning', 'summarize', 'review'];
+export const PROVEN_ROLES = ['execution', 'code', 'plan', 'debug', 'reasoning', 'summarize', 'review', 'graphics'];
 // Proven role -> routing chains it appends to after quarantine.
 // Append-only: discovered models never displace proven primaries.
 export const ROLE_CHAINS = {
@@ -32,6 +32,7 @@ export const ROLE_CHAINS = {
   reasoning: ['reasoning'],
   summarize: ['summarize'],
   review: ['review'],
+  graphics: ['graphics'],
 };
 export const DEFAULT_REGISTRY_PATH = join(dirname(fileURLToPath(import.meta.url)), '../models.json');
 

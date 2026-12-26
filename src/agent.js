@@ -17,6 +17,21 @@ const SYSTEM = `You are an autonomous coding agent. Reply with exactly one JSON 
 apply_patch find must match the file exactly once. Read files before patching. Say done only when tests pass.
 delegate spawns a bounded subagent (read-only unless write:true; it cannot delegate further). Use it for parallel-style exploration, review, or isolated failure — not sequential coding steps.`;
 
+// Graphics parity: a graphics task codes from the identical house
+// design system Frink uses — same tokens, templates, beauty gate —
+// distilled from autodev-graphics-pack/DESIGN.md + PROMPTS.md (read
+// those files when present in the workspace; this summary is the
+// always-on floor so taste is never improvised).
+export const GRAPHICS_SYSTEM = `
+GRAPHICS TASK — code graphics the house way, identically every time:
+Tokens: bg near-black #070a10 (never pure black), surface #0c1119/#111826, ink #f2f7fb, muted #93a7ba, green #39ff7a leads, cyan #22d3ee, amber #ffb02e sparingly, magenta #e879f9, red #ff5c7a danger only, hairline borders rgba(147,167,186,.16) 1px. Bright text on near-black; one accent leads per view, vivid not neon soup.
+Type: Space Grotesk display + IBM Plex Mono UI (Fraunces+Inter for websites). Small stylized compact — ui 12px, body 13.5, micro-labels 10-11 uppercase letterspaced; inputs 16px anti-zoom only. Nothing default-sized, nothing big and clumsy. Gradient title white->green->cyan.
+Surfaces: layered gradient + soft deep shadow + inner top highlight + hairline; glass backdrop blur(14px) saturate(1.4) on sticky headers/docks. Radius 8/14/20/pill. Glow = colored shadow 0 0 24px rgba(accent,.35), canvas shadowBlur+additive particles; glow only on the important thing.
+Layout: flex column, ONE scroll region (transcript/content flex:1 min-height:0 overflow auto), header/quota/dock in-flow flex:none — no overlays ever, composer dock reserved space visible above Android keyboard (visualViewport/dvh, safe-area). Mobile-first 390px.
+Motion: 140/240/480ms easeOutCubic, easeOutBack pops, 55ms card stagger, press-scale .97, sequentially pulsing ellipsis while working, prefers-reduced-motion -> static.
+Beauty gate before done: contrast >=4.5 body / >=3 large; no overlap or clipped text at 390px and desktop; type small/stylized; surfaces layered not flat gray; empty/loading/error states designed; a stranger would call it clean and compact, never ugly and big. If any item fails, fix that exact item — never generic prettier. Full system: autodev-graphics-pack/DESIGN.md, decomposition + visual QA: autodev-graphics-pack/PROMPTS.md.`;
+export const isGraphicsTask = (taskType) => ['graphics', 'design', 'ui', 'visual'].includes(taskType);
+
 // Format discipline, tolerant-first. The prompt stays strict (one JSON
 // action, no prose) but the parser is forgiving: reasoning models narrate,
 // wrap actions in think tags/code fences, and bundle several actions in
@@ -133,7 +148,7 @@ async function runTaskInner(kernel, tools, adapters, { goal, dataClass = 'public
   };
   const queue = []; // salvaged extra actions from a bundled reply, in order
   const filesRead = [];
-  const system = SYSTEM + (depth >= 1 ? '\nYou are a subagent: delegate is unavailable to you.' : '') + (!write ? '\nYou are READ-ONLY: apply_patch will be denied. Explore and report via done summary.' : '');
+  const system = SYSTEM + (isGraphicsTask(taskType) ? GRAPHICS_SYSTEM : '') + (depth >= 1 ? '\nYou are a subagent: delegate is unavailable to you.' : '') + (!write ? '\nYou are READ-ONLY: apply_patch will be denied. Explore and report via done summary.' : '');
 
   // Bounded subagent: own task/ledger branch, step+token budget, read-only
   // unless write granted, depth cap 1, max 3 concurrent (execution here is
@@ -188,7 +203,10 @@ async function runTaskInner(kernel, tools, adapters, { goal, dataClass = 'public
       classification = { taskType: 'execution' };
     } else {
       if (usageTokens >= budgetTokens || modelCalls >= budgetCalls) return budgetStop(i);
+      // Graphics tasks stay on the graphics chain every step (visual
+      // judgment throughout, not just planning); failures still debug.
       classification = pendingDebug ? { taskType: 'debug' }
+        : isGraphicsTask(taskType) ? { taskType: 'graphics' }
         : i === 0 && !history.length ? { taskType: taskType ?? 'plan' } : { taskType: 'execution' };
       // Repo-map packet on the first model prompt only; later prompts
       // carry compacted history instead of re-sending the file list.

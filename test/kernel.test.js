@@ -11,7 +11,7 @@ import { validateCandidate, integrateCandidate, loadRegistry, registryDescriptor
 import { Tools } from '../src/tools.js';
 import { FakeProvider, GroqProvider, NemotronProvider, GeminiFlashLiteProvider, GeminiFlashProvider,
   livePool, poolDescriptors, GEMINI_FLASH_LITE, GEMINI_FLASH, GROQ_GPT_OSS_120B, NVIDIA_NEMOTRON } from '../src/providers.js';
-import { runTask, parseActions, validateAction } from '../src/agent.js';
+import { runTask, parseActions, validateAction, GRAPHICS_SYSTEM, isGraphicsTask } from '../src/agent.js';
 import { narrate } from '../src/narrate.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -373,6 +373,36 @@ test('routing: each task type goes to its proven model', () => {
   assert.equal(route('plan').chosen.chainPosition, 0);
   assert.deepEqual(route('summarize').ranked.map(r => r.provider.id),
     [GEMINI_FLASH_LITE.id, NVIDIA_NEMOTRON.id, GROQ_GPT_OSS_120B.id, GEMINI_FLASH.id]);
+});
+
+test('graphics: Flash first, Nemotron second, aliases route graphics', () => {
+  assert.deepEqual(route('graphics').ranked.map(r => r.provider.id),
+    [GEMINI_FLASH.id, NVIDIA_NEMOTRON.id, GROQ_GPT_OSS_120B.id, GEMINI_FLASH_LITE.id]);
+  for (const t of ['design', 'ui', 'visual']) {
+    assert.equal(route(t).chosen.provider.id, GEMINI_FLASH.id, t);
+    assert.ok(isGraphicsTask(t), t);
+  }
+  assert.ok(isGraphicsTask('graphics')); assert.ok(!isGraphicsTask('code'));
+});
+
+test('graphics: prompt carries house tokens + beauty gate, other tasks do not', async () => {
+  for (const needle of ['#070a10', '#39ff7a', '#22d3ee', '#ffb02e', '#e879f9',
+    'Space Grotesk', 'IBM Plex Mono', 'glass', 'hairline', 'ONE scroll region',
+    'no overlays', 'Beauty gate', 'contrast >=4.5', 'ugly and big',
+    'autodev-graphics-pack/DESIGN.md', 'autodev-graphics-pack/PROMPTS.md'])
+    assert.ok(GRAPHICS_SYSTEM.includes(needle), `GRAPHICS_SYSTEM missing ${needle}`);
+  const work = mkdtempSync(join(tmpdir(), 'autodev-gfx-'));
+  writeFileSync(join(work, 'package.json'), '{"type":"module","scripts":{"test":"node -e \\"process.exit(0)\\""}}');
+  const gfx = new FakeProvider(GEMINI_FLASH, [{ action: { tool: 'done', args: { summary: 'styled' } } }]);
+  const r = await runTask(new Kernel({ providers: [gfx.descriptor] }), new Tools(work), [gfx],
+    { goal: 'Make the header stunning', taskType: 'graphics' });
+  assert.equal(r.ok, true);
+  assert.ok(gfx.requests[0].req.system.includes('#39ff7a'));
+  assert.ok(gfx.requests[0].req.system.includes('Beauty gate'));
+  assert.equal(r.ledger.find(e => e.type === 'model.selected').payload.taskType, 'graphics');
+  const plain = new FakeProvider(GROQ_GPT_OSS_120B, [{ action: { tool: 'done' } }]);
+  await runTask(new Kernel({ providers: [plain.descriptor] }), new Tools(work), [plain], { goal: 'x' });
+  assert.ok(!plain.requests[0].req.system.includes('GRAPHICS TASK'));
 });
 
 test('routing: gates override the chain (sensitive -> Groq, quota -> next)', () => {
