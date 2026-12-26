@@ -54,7 +54,16 @@ export class EventLog {
     const ts = nowIso();
     this.db.prepare('INSERT INTO events(ts,task_id,type,payload) VALUES(?,?,?,?)')
       .run(ts, taskId, type, JSON.stringify(payload));
-    return { ts, taskId, type, payload };
+    const event = { ts, taskId, type, payload };
+    // Live listeners (narration/UI) see events as they happen; a broken
+    // listener must never break the ledger.
+    for (const fn of this.listeners ?? []) { try { fn(event); } catch { /* ignore */ } }
+    return event;
+  }
+  /** Subscribe to events as they are appended. Returns unsubscribe. */
+  subscribe(fn) {
+    (this.listeners ??= new Set()).add(fn);
+    return () => this.listeners.delete(fn);
   }
   events(taskId) {
     return this.db.prepare('SELECT seq,ts,type,payload FROM events WHERE task_id=? ORDER BY seq')

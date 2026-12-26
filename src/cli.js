@@ -38,7 +38,7 @@ if (mode === 'demo') {
   const groq = new FakeProvider(GROQ_GPT_OSS_120B, [{ rateLimit: true, retryAfterMs: 60_000 }]);
   const lite = new FakeProvider(GEMINI_FLASH_LITE, [{ action: fix }, { action: { tool: 'done' } }]);
   const kernel = new Kernel({ log: new EventLog(join(work, 'ledger.db')), providers: [groq.descriptor, lite.descriptor] });
-  const { ok, ledger } = await runTask(kernel, new Tools(work), [groq, lite], { goal: GOAL });
+  const { ok, ledger } = await runTask(kernel, new Tools(work), [groq, lite], { goal: GOAL, onEvent: (t) => console.log(`› ${t}`) });
   report(ok, ledger, 'DEMO PASS: fallback + checkpoint restart + planted defect fixed + tests green.');
 } else if (mode === 'live') {
   const adapters = livePool();
@@ -55,7 +55,7 @@ if (mode === 'demo') {
   console.log(`Pool: ${adapters.map(a => `${a.descriptor.id} (${a.model})`).join(', ')} — no default; kernel selects per step.`);
   const kernel = new Kernel({ log: new EventLog(join(work, 'ledger.db')), providers: adapters.map(a => a.descriptor) });
   try {
-    const { ok, ledger } = await runTask(kernel, new Tools(work), adapters, { goal: GOAL, maxSteps: 12 });
+    const { ok, ledger } = await runTask(kernel, new Tools(work), adapters, { goal: GOAL, maxSteps: 12, onEvent: (t) => console.log(`› ${t}`) });
     console.log(`Ledger DB: ${join(work, 'ledger.db')}`);
     report(ok, ledger, 'LIVE PASS: real provider fixed the planted defect; tests green; ledger above is the evidence.');
   } catch (err) {

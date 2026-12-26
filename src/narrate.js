@@ -1,0 +1,72 @@
+// Plain-language narration: ledger event -> one simple human line, or
+// null for bookkeeping noise (checkpoints, step records). This is the
+// "show me what it's doing in simple terms while it's doing it" layer;
+// the ledger stays the evidence, narration is just its translation.
+
+export function friendlyModel(id = '') {
+  const s = String(id).toLowerCase();
+  if (s.includes('nemotron')) return 'Nemotron';
+  if (s.includes('flash-lite')) return 'Gemini Flash-Lite';
+  if (s.includes('gemini') && s.includes('flash')) return 'Gemini Flash';
+  if (s.includes('gpt-oss')) return 'GPT-OSS';
+  return String(id).split('/').at(-1) || 'The model';
+}
+
+const clip = (s, n = 80) => { s = String(s ?? ''); return s.length > n ? `${s.slice(0, n)}…` : s; };
+
+const FALLBACK_LINES = {
+  rate_limited: (m) => `${m} hit its free limit — switching to the next model`,
+  timeout: (m) => `${m} took too long — switching to the next model`,
+  malformed_output: (m) => `${m}'s reply didn't make sense — asking another model`,
+  quota_exhausted: (m) => `${m} is out of free quota today — switching models`,
+  provider_unavailable: (m) => `${m} isn't answering — switching to the next model`,
+};
+
+const FAILURE_LINES = {
+  patch_anchor: "Patch didn't fit, trying another way",
+  write_denied: 'Helper tried to edit a file but it is read-only — blocked',
+  delegate_depth: 'Helper tried to ask its own helper — not allowed, carrying on',
+  delegate_concurrency: 'Too many helpers already — carrying on without one',
+  path_escape: 'Blocked a file path outside the workspace',
+  diff_too_large: 'That change was too big — asking for a smaller one',
+  tool_not_allowed: 'Blocked a tool that is not on the allowlist',
+};
+
+export function narrate(event) {
+  if (!event?.type) return null;
+  const p = event.payload ?? {};
+  switch (event.type) {
+    case 'task.created': return p.goal ? `Starting: ${clip(p.goal)}` : 'Starting…';
+    case 'task.resumed': return 'Picking up where it left off';
+    case 'model.selected': return `${friendlyModel(p.provider)} is thinking…`;
+    case 'model.fallback': return (FALLBACK_LINES[p.reason] ?? ((m) => `${m} stumbled — switching models`))(friendlyModel(p.from));
+    case 'model.no_eligible_provider': return 'No model available right now — paused safely, nothing lost';
+    case 'action.proposed':
+      switch (p.tool) {
+        case 'read_file': return `Reading ${p.path ?? 'a file'}`;
+        case 'search': return `Searching for "${clip(p.pattern ?? '', 40)}"`;
+        case 'apply_patch': return `Editing ${p.path ?? 'a file'}`;
+        case 'run_tests': return 'Running the tests…';
+        case 'delegate': return 'Asking a helper to explore…';
+        case 'done': return 'Checking the work…';
+        default: return null;
+      }
+    case 'action.failed': return FAILURE_LINES[p.code] ?? 'That step hit a snag — trying another way';
+    case 'file.changed': return p.created ? `Created ${p.path}` : `Changed ${p.path}`;
+    case 'checkpoint':
+      if (p.name === 'verified') return p.state?.testsOk ? 'Tests passed ✓' : "Tests didn't pass yet — figuring out why";
+      return null;
+    case 'task.failed_verification': return null; // checkpoint line already said it
+    case 'task.reviewed': return p.approve ? 'Reviewer approved ✓' : 'Reviewer sent it back for fixes';
+    case 'task.delegation_result': return p.ok ? 'Helper reported back ✓' : "Helper couldn't finish — carrying on";
+    case 'task.completed': return p.summary && p.summary !== 'done' ? `Done ✓ ${clip(p.summary)}` : 'Done ✓';
+    case 'task.stopped': return 'Stopped — nothing more will change';
+    case 'task.rolled_back': {
+      const n = (p.restored?.length ?? 0) + (p.removed?.length ?? 0);
+      return `Rolled back ${n} file${n === 1 ? '' : 's'} — changes deleted`;
+    }
+    case 'task.budget_exhausted': return 'Out of token budget — stopping here';
+    case 'task.step_budget_exhausted': return 'Ran out of steps — stopping here';
+    default: return null; // checkpoints, step.*, model.responded/escalated, task.delegated…
+  }
+}

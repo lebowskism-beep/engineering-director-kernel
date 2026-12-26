@@ -10,6 +10,7 @@ import { Tools } from '../src/tools.js';
 import { FakeProvider, GroqProvider, NemotronProvider, GeminiFlashLiteProvider, GeminiFlashProvider,
   livePool, GEMINI_FLASH_LITE, GEMINI_FLASH, GROQ_GPT_OSS_120B, NVIDIA_NEMOTRON } from '../src/providers.js';
 import { runTask } from '../src/agent.js';
+import { narrate } from '../src/narrate.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const step = { taskType: 'implement', dataClass: 'public', needsTools: true, needsStructured: true, contextTokens: 4000, estimatedTokens: 1500 };
@@ -608,4 +609,69 @@ test('delegate: write granted patches; parent rollback deletes subagent changes'
   const rb = rollbackTask(kernel, tools, res.taskId);
   assert.deepEqual(rb.restored, ['a.js']);
   assert.equal(readFileSync(join(tools.root, 'a.js'), 'utf8'), 'export const answer = 42;\n');
+});
+
+// --- Plain-language narration ---------------------------------------------
+
+test('narrate: ledger events map to simple human lines, noise maps to null', () => {
+  const ev = (type, payload = {}) => ({ type, payload });
+  assert.equal(narrate(ev('task.created', { goal: 'Fix it' })), 'Starting: Fix it');
+  assert.equal(narrate(ev('model.selected', { provider: 'nvidia/nemotron-3.5-lightning-30b-a3b' })), 'Nemotron is thinking…');
+  assert.equal(narrate(ev('model.selected', { provider: 'google/gemini-3.5-flash-lite' })), 'Gemini Flash-Lite is thinking…');
+  assert.equal(narrate(ev('action.proposed', { tool: 'read_file', path: 'src/tasks.js' })), 'Reading src/tasks.js');
+  assert.equal(narrate(ev('action.proposed', { tool: 'delegate' })), 'Asking a helper to explore…');
+  assert.equal(narrate(ev('action.failed', { code: 'patch_anchor' })), "Patch didn't fit, trying another way");
+  assert.match(narrate(ev('model.fallback', { from: 'groq/gpt-oss-120b', reason: 'rate_limited' })), /GPT-OSS hit its free limit/);
+  assert.equal(narrate(ev('checkpoint', { name: 'verified', state: { testsOk: true } })), 'Tests passed ✓');
+  assert.equal(narrate(ev('task.stopped')), 'Stopped — nothing more will change');
+  assert.equal(narrate(ev('task.rolled_back', { restored: ['a.js'], removed: ['b.js'] })), 'Rolled back 2 files — changes deleted');
+  assert.equal(narrate(ev('checkpoint', { name: 'after-step-0', state: {} })), null);
+  assert.equal(narrate(ev('step.completed', { stepId: 'x' })), null);
+  assert.equal(narrate(null), null);
+});
+
+test('narrate: onEvent fires live, in order, while the task runs', async () => {
+  const lines = [];
+  const fake = new FakeProvider(GROQ_GPT_OSS_120B, [
+    { action: { tool: 'read_file', args: { path: 'a.js' } } },
+    { action: { tool: 'apply_patch', args: { path: 'a.js', find: '42', replace: '43' } } },
+    { action: { tool: 'done', args: { summary: 'bumped' } } },
+  ]);
+  const kernel = new Kernel({ providers: [fake.descriptor] });
+  const tools = new Tools(delegateWork());
+  let linesDuringRun = 0;
+  const origCall = fake.call.bind(fake);
+  fake.call = async (...a) => { linesDuringRun = lines.length; return origCall(...a); };
+  const res = await runTask(kernel, tools, [fake],
+    { goal: 'bump answer', onEvent: (text) => lines.push(text) });
+  assert.equal(res.ok, true);
+  assert.ok(linesDuringRun > 0, 'narration arrived before the task finished');
+  const order = ['Starting: bump answer', 'GPT-OSS is thinking…', 'Reading a.js',
+    'Editing a.js', 'Changed a.js', 'Checking the work…', 'Tests passed ✓', 'Done ✓ bumped'];
+  let at = -1;
+  for (const want of order) {
+    const i = lines.indexOf(want, at + 1);
+    assert.ok(i > at, `missing or out of order: ${want} in ${JSON.stringify(lines)}`);
+    at = i;
+  }
+  const rbLines = [];
+  rollbackTask(kernel, tools, res.taskId, (t) => rbLines.push(t));
+  assert.deepEqual(rbLines, ['Rolled back 1 file — changes deleted']);
+});
+
+test('narrate: helper lines are prefixed in the parent feed', async () => {
+  const lines = [];
+  const fake = new FakeProvider(GROQ_GPT_OSS_120B, [
+    { action: { tool: 'delegate', args: { goal: 'What is in a.js?' } } },
+    { action: { tool: 'read_file', args: { path: 'a.js' } } },
+    { action: { tool: 'done', args: { summary: 'answer = 42' } } },
+    { action: { tool: 'done', args: { summary: 'parent done' } } },
+  ]);
+  const kernel = new Kernel({ providers: [fake.descriptor] });
+  const res = await runTask(kernel, new Tools(delegateWork()), [fake],
+    { goal: 'parent goal', onEvent: (t) => lines.push(t) });
+  assert.equal(res.ok, true);
+  assert.ok(lines.includes('Asking a helper to explore…'), JSON.stringify(lines));
+  assert.ok(lines.includes('Helper — reading a.js'), JSON.stringify(lines));
+  assert.ok(lines.includes('Helper reported back ✓'), JSON.stringify(lines));
 });

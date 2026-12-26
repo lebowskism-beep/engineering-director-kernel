@@ -2,6 +2,8 @@
 // it through allowlisted tools -> observation feeds the next prompt ->
 // checkpoint -> repeat -> tests are ground truth.
 import { KernelError } from './kernel.js';
+import { narrate } from './narrate.js';
+export { narrate } from './narrate.js';
 
 const SYSTEM = `You are an autonomous coding agent. Reply with exactly one JSON action, no markdown, no prose:
 {"tool":"read_file","args":{"path":"src/x.js"}}
@@ -38,7 +40,27 @@ export function parseAction(out) {
 
 const activeDelegates = new WeakMap(); // kernel -> in-flight delegate count (cap 3)
 
-export async function runTask(kernel, tools, adapters, { goal, dataClass = 'public', maxSteps = 8, taskId = null, timeoutMs = 60_000, review = false, signal = null, depth = 0, write = true, budgetTokens = null, taskType = null, parentTaskId = null }) {
+/** Run a task. `onEvent(text, event)` (optional) receives plain-language
+ *  narration live, as each ledger event happens — "Reading src/x.js",
+ *  "Nemotron is thinking…", "Tests passed ✓". Helper (delegate) lines
+ *  are prefixed so the feed stays readable. */
+export async function runTask(kernel, tools, adapters, opts) {
+  const { goal, onEvent = null, depth = 0 } = opts;
+  let { taskId = null } = opts;
+  if (!onEvent) return runTaskInner(kernel, tools, adapters, opts);
+  const fresh = taskId == null;
+  if (fresh) taskId = kernel.createTask(goal);
+  const emit = (event) => {
+    const text = narrate(event);
+    if (text) onEvent(depth > 0 ? `Helper — ${text[0].toLowerCase()}${text.slice(1)}` : text, event);
+  };
+  if (fresh) emit({ type: 'task.created', payload: { goal } });
+  const unsubscribe = kernel.log.subscribe((e) => { if (e.taskId === taskId) emit(e); });
+  try { return await runTaskInner(kernel, tools, adapters, { ...opts, taskId }); }
+  finally { unsubscribe(); }
+}
+
+async function runTaskInner(kernel, tools, adapters, { goal, dataClass = 'public', maxSteps = 8, taskId = null, timeoutMs = 60_000, review = false, signal = null, depth = 0, write = true, budgetTokens = null, taskType = null, parentTaskId = null, onEvent = null }) {
   if (taskId == null) { taskId = kernel.createTask(goal); kernel.checkpoint(taskId, 'start', { goal }); }
   else if (!kernel.ledger(taskId).some(e => e.type === 'checkpoint')) { if (!kernel.ledger(taskId).length) kernel.log.append(taskId, 'task.created', { goal, parentTaskId, depth }); kernel.checkpoint(taskId, 'start', { goal }); }
   else kernel.log.append(taskId, 'task.resumed', { checkpoint: kernel.lastCheckpoint(taskId)?.id ?? null });
@@ -72,7 +94,7 @@ export async function runTask(kernel, tools, adapters, { goal, dataClass = 'publ
       const r = await runTask(kernel, tools, adapters, { goal: args.goal, dataClass,
         maxSteps: grant.maxSteps, taskId: childTaskId, timeoutMs, signal,
         depth: depth + 1, write: grant.write, budgetTokens: grant.maxTokens,
-        taskType: grant.taskType, parentTaskId: taskId });
+        taskType: grant.taskType, parentTaskId: taskId, onEvent });
       // Parent rollback must delete subagent changes too: mirror the
       // child's file.changed evidence into the parent ledger.
       for (const e of kernel.ledger(childTaskId))
@@ -122,7 +144,8 @@ export async function runTask(kernel, tools, adapters, { goal, dataClass = 'publ
     // Author = who wrote the code (apply_patch), for review diversity.
     if (action.tool === 'apply_patch')
       authorFamily = kernel.providers.find(p => p.id === out.providerId)?.family ?? authorFamily;
-    kernel.log.append(taskId, 'action.proposed', { tool: action.tool, provider: out.providerId });
+    kernel.log.append(taskId, 'action.proposed', { tool: action.tool, provider: out.providerId,
+      path: action.args?.path ?? null, pattern: action.args?.pattern ?? null });
 
     if (action.tool === 'done') {
       const summary = action.args?.summary ?? 'done';
@@ -205,7 +228,7 @@ export async function runTask(kernel, tools, adapters, { goal, dataClass = 'publ
 /** Delete exactly the changes a task made: restore modified files to
  *  their ledger-recorded before-content, remove files it created.
  *  Idempotent — a second rollback changes nothing. */
-export function rollbackTask(kernel, tools, taskId) {
+export function rollbackTask(kernel, tools, taskId, onEvent = null) {
   const events = kernel.ledger(taskId);
   const lastRollback = events.map(e => e.type).lastIndexOf('task.rolled_back');
   const changes = [];
@@ -213,10 +236,13 @@ export function rollbackTask(kernel, tools, taskId) {
     if (e.type === 'file.changed' && i > lastRollback && !changes.some(c => c.path === e.payload.path))
       changes.push({ path: e.payload.path, before: e.payload.before });
   });
-  if (!changes.length)
+  if (!changes.length) {
+    onEvent?.('Nothing to roll back — no changes to delete', null);
     return { taskId, restored: [], removed: [], alreadyRolledBack: lastRollback >= 0 };
+  }
   const { restored, removed } = tools.rollback(changes);
-  kernel.log.append(taskId, 'task.rolled_back', { restored, removed });
+  const event = kernel.log.append(taskId, 'task.rolled_back', { restored, removed });
+  onEvent?.(narrate(event), event);
   return { taskId, restored, removed, alreadyRolledBack: false };
 }
 export function parseVerdict(out) {

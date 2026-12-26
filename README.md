@@ -86,7 +86,7 @@ kernel daily budget is effective: RPD x ~2k tokens per typical step
 ## Run it
 
 ```sh
-npm test     # 38 tests: routing, gates, quota, fallback, escalation, restart-resume, adapter, e2e
+npm test     # 41 tests: routing, gates, quota, fallback, escalation, restart-resume, adapter, e2e
 npm run demo # Groq rate-limits -> Nemotron fallback -> planted defect fixed
 npm run live # real acceptance vs examples/synthetic; pool = whichever of
              # GEMINI_API_KEY / GROQ_API_KEY / NVIDIA_API_KEY are in env
@@ -135,3 +135,15 @@ subagent failure is isolated as a result, not parent death. Write-granted
 subagent changes are mirrored into the parent ledger (`file.changed` with
 `viaDelegate`), so parent rollback deletes them too. Earns its quota for
 exploration, review, and isolated failure — not sequential coding steps.
+
+## Plain-language narration
+
+`runTask(..., { onEvent })` calls `onEvent(text, event)` live as each
+ledger event happens, translated to simple terms by `narrate(event)`
+(`src/narrate.js`): "Reading src/tasks.js", "Nemotron is thinking…",
+"Patch didn't fit, trying another way", "Tests passed ✓", "Stopped —
+nothing more will change", "Rolled back 2 files — changes deleted".
+Bookkeeping events (checkpoints, step records) narrate to `null` and are
+skipped; helper (delegate) lines are prefixed `Helper — …`.
+`rollbackTask(kernel, tools, taskId, onEvent)` narrates too. The CLI
+demo/live modes print the feed with a `›` prefix.
