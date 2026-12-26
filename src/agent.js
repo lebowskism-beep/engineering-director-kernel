@@ -16,7 +16,8 @@ const SYSTEM = `You are an autonomous coding agent. Reply with exactly one JSON 
 {"tool":"apply_patch","args":{"path":"src/x.js","find":"exact existing text","replace":"new text"}}
 {"tool":"run_tests","args":{}}
 {"tool":"delegate","args":{"goal":"bounded sub-task","taskType":"execution","maxSteps":4,"maxTokens":10000,"write":false}}
-{"tool":"done","args":{"summary":"what you found or did"}}
+{"tool":"done","args":{"summary":"what you did"}}
+Build tasks: done requires a real file change. If no change is genuinely correct, say so explicitly: {"tool":"done","args":{"summary":"...","noChange":"why no file change is the correct outcome"}} — done with empty diff and no justification is rejected as fake-done.
 apply_patch find must match the file exactly once. Read files before patching. Say done only when tests pass.
 delegate spawns a bounded subagent (read-only unless write:true; it cannot delegate further). Use it for parallel-style exploration, review, or isolated failure — not sequential coding steps.`;
 
@@ -34,6 +35,21 @@ Layout: flex column, ONE scroll region (transcript/content flex:1 min-height:0 o
 Motion: 140/240/480ms easeOutCubic, easeOutBack pops, 55ms card stagger, press-scale .97, sequentially pulsing ellipsis while working, prefers-reduced-motion -> static.
 Beauty gate before done: contrast >=4.5 body / >=3 large; no overlap or clipped text at 390px and desktop; type small/stylized; surfaces layered not flat gray; empty/loading/error states designed; a stranger would call it clean and compact, never ugly and big. If any item fails, fix that exact item — never generic prettier. Full system: autodev-graphics-pack/DESIGN.md, decomposition + visual QA: autodev-graphics-pack/PROMPTS.md.`;
 export const isGraphicsTask = (taskType) => ['graphics', 'design', 'ui', 'visual'].includes(taskType);
+// Build tasks must produce a real diff to claim done (fake-done gate).
+// Investigation/read-only work is exempt; any build task may instead
+// give an explicit noChange justification, ledgered for audit.
+export const BUILD_TASK_TYPES = new Set(['graphics','design','ui','visual','code','execution','game','app','website','mobile','windows','feature','fix','build']);
+export const isBuildTask = (taskType, opts = {}) =>
+  opts.requireChange === true || BUILD_TASK_TYPES.has(taskType);
+/** Real diff = a changed file whose current content differs from before. */
+export function hasRealDiff(tools) {
+  for (const { path, before } of tools.changesList()) {
+    let after = null;
+    try { after = tools.readFile(path); } catch { after = null; }
+    if (after !== before) return true;
+  }
+  return false;
+}
 
 // Format discipline, tolerant-first. The prompt stays strict (one JSON
 // action, no prose) but the parser is forgiving: reasoning models narrate,
@@ -97,6 +113,9 @@ export function validateAction(action) {
   }
   if (action.tool === 'done' && args.summary !== undefined && typeof args.summary !== 'string')
     return `done args.summary must be a string, got ${typeof args.summary}`;
+  if (action.tool === 'done' && args.noChange !== undefined &&
+      (typeof args.noChange !== 'string' || args.noChange.trim().length < 10))
+    return 'done args.noChange must be an explicit justification string (>=10 chars)';
   return null;
 }
 
@@ -122,7 +141,7 @@ export async function runTask(kernel, tools, adapters, opts) {
   finally { unsubscribe(); }
 }
 
-async function runTaskInner(kernel, tools, adapters, { goal, dataClass = 'public', maxSteps = 8, taskId = null, timeoutMs = 60_000, review = true, signal = null, depth = 0, write = true, budgetTokens = null, budgetCalls = null, taskType = null, parentTaskId = null, onEvent = null }) {
+async function runTaskInner(kernel, tools, adapters, { goal, dataClass = 'public', maxSteps = 8, taskId = null, timeoutMs = 60_000, review = true, signal = null, depth = 0, write = true, budgetTokens = null, budgetCalls = null, taskType = null, parentTaskId = null, onEvent = null, requireChange = null }) {
   // Budget guard: soft caps per task (delegate passes its own token cap).
   // Warning at 70%, clean stop at cap, checkpoint preserved. Queued
   // salvaged actions drain free even at cap — they cost no calls.
@@ -397,6 +416,19 @@ async function runTaskInner(kernel, tools, adapters, { goal, dataClass = 'public
         history.push(`done claimed but tests FAILED:\n${tail(tests.result)}`);
         continue;
       }
+      // Fake-done gate: build task + tests green + empty diff = not done.
+      // Explicit noChange justification is the only no-diff exit, ledgered.
+      if (isBuildTask(taskType, { requireChange }) && !hasRealDiff(tools)) {
+        const justification = action.args?.noChange?.trim();
+        if (!justification) {
+          kernel.log.append(taskId, 'task.fake_done_rejected', { step: i, taskType, changeCount,
+            reason: 'build task claimed done with empty diff and no noChange justification' });
+          failures++; pendingDebug = true;
+          history.push('FAKE-DONE REJECTED: tests pass but you changed nothing (empty diff). A build task must apply_patch a real change, or reply done with args.noChange explicitly justifying why no file change is correct.');
+          continue;
+        }
+        kernel.log.append(taskId, 'task.no_change_justified', { step: i, taskType, justification });
+      }
       // Self-review loop (default on, review:false opts out): a
       // different-family model critiques the actual diff against the
       // goal + gates. One repair round max: reject -> author fixes ->
@@ -418,7 +450,7 @@ async function runTaskInner(kernel, tools, adapters, { goal, dataClass = 'public
           try { verdict = await kernel.modelStep(taskId,
             { taskType: 'review', dataClass, needsStructured: true,
               contextTokens: stepContextTokens + Math.ceil(diff.length / 4), estimatedTokens: 1000, authorFamily, timeoutMs, signal },
-            (p, opts) => { modelCalls++; return byId.get(p.id).call({ system: 'You are an adversarial reviewer from a different model family than the author. Critique the diff against the goal and gates: correctness, missing requirements, broken states, security, visual/layout (overflow, contrast >=4.5, targets >=44px, one scroll region), fake-done. Approve only if it truly meets the goal. Reply with exactly one JSON object: {"approve":true} or {"approve":false,"reason":"specific fixable defect"}', prompt: `Goal: ${goal}\nTask type: ${taskType ?? 'code'}\nDiff (before -> after):\n${diff}\nHistory:\n${compactHistory(history)}\nTests pass. Approve completion?` }, opts); },
+            (p, opts) => { modelCalls++; return byId.get(p.id).call({ system: 'You are an adversarial reviewer from a different model family than the author. Critique the diff against the goal and gates: correctness, missing requirements, broken states, security, visual/layout (overflow, contrast >=4.5, targets >=44px, one scroll region), fake-done. Approve only if it truly meets the goal. Reply with exactly one JSON object: {"approve":true} or {"approve":false,"reason":"specific fixable defect"}', prompt: `Goal: ${goal}\nTask type: ${taskType ?? 'code'}\nDiff (before -> after):\n${diff}\nFinal state of changed files (pre-existing scaffold counts toward the goal — judge the FINAL artifact, not diff size):\n${tools.changesList().map(c=>{try{return `--- ${c.path} (final)\n${clip(tools.readFile(c.path),3000)}`}catch{return `--- ${c.path} (deleted)`}}).join('\n')}\nHistory:\n${compactHistory(history)}\nTests pass. Approve completion?` }, opts); },
             (o) => parseVerdict(o) != null); }
           catch (err) { if (err.code === 'task_stopped') throw err;
             kernel.log.append(taskId, 'task.review_failed', { code: err.code ?? 'error', message: err.message, round: reviews });
@@ -487,7 +519,7 @@ async function runTaskInner(kernel, tools, adapters, { goal, dataClass = 'public
       // actions are discarded, no extra model call). Red -> debug
       // observation as usual. Read-only delegation is exploration:
       // the parent still decides the next step, never auto-done.
-      if (action.tool === 'delegate' && result?.ok && result.write && write && !replayed) {
+      if (action.tool === 'delegate' && result?.ok && result.write && write && !replayed && hasRealDiff(tools)) {
         const t = await kernel.runStep(taskId, `auto-verify-delegate-${i}`,
           { tool: 'run_tests', auto: true, via: 'delegation', at: i }, () => tools.runTests());
         lastTest = { result: t.result, changeCount };

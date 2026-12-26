@@ -395,7 +395,7 @@ test('graphics: prompt carries house tokens + beauty gate, other tasks do not', 
     assert.ok(GRAPHICS_SYSTEM.includes(needle), `GRAPHICS_SYSTEM missing ${needle}`);
   const work = mkdtempSync(join(tmpdir(), 'autodev-gfx-'));
   writeFileSync(join(work, 'package.json'), '{"type":"module","scripts":{"test":"node -e \\"process.exit(0)\\""}}');
-  const gfx = new FakeProvider(GEMINI_FLASH, [{ action: { tool: 'done', args: { summary: 'styled' } } }]);
+  const gfx = new FakeProvider(GEMINI_FLASH, [{ action: { tool: 'done', args: { summary: 'styled', noChange: 'Prompt-wiring test only; no file change intended here.' } } }]);
   const r = await runTask(new Kernel({ providers: [gfx.descriptor] }), new Tools(work), [gfx],
     { goal: 'Make the header stunning', taskType: 'graphics' });
   assert.equal(r.ok, true);
@@ -1281,7 +1281,7 @@ test('knowledge: digest+slices within 1500-token budget, wired by taskType', asy
   const dir = mkdtempSync(join(tmpdir(), 'k-know-'));
   writeFileSync(join(dir, 'package.json'), JSON.stringify({ type: 'module', scripts: { test: 'node --test' } }));
   writeFileSync(join(dir, 'x.test.js'), "import {test} from 'node:test'; test('ok',()=>{});\n");
-  const fake = new FakeProvider(GROQ_GPT_OSS_120B, [{ action: { tool: 'done', args: { summary: 'ok' } } }]);
+  const fake = new FakeProvider(GROQ_GPT_OSS_120B, [{ action: { tool: 'done', args: { summary: 'ok', noChange: 'Prompt-wiring test only; no file change intended here.' } } }]);
   const k = new Kernel({ providers: [fake.descriptor] });
   const r = await runTask(k, new Tools(dir), [fake], { goal: 'make a game', taskType: 'game', maxSteps: 2 });
   assert.equal(r.ok, true);
@@ -1582,4 +1582,65 @@ test('sambanova: registry marks unavailable; selection skips fast even with key'
   assert.equal(validateCandidate(candidate({ availability: 'maybe' })).ok, false);
   assert.equal(validateCandidate(candidate({ availability: 'unavailable',
     unavailableReason: '402 PAYMENT_METHOD_REQUIRED; no $0 route' })).ok, true);
+});
+
+test('fake-done: build task done with empty diff rejected, then patch completes', async () => {
+  const work = mkdtempSync(join(tmpdir(), 'autodev-fakedone-'));
+  writeFileSync(join(work, 'package.json'), '{"type":"module","scripts":{"test":"node -e \\"process.exit(0)\\""}}');
+  writeFileSync(join(work, 'index.html'), '<h1>old</h1>\n');
+  const fake = new FakeProvider(GEMINI_FLASH, [
+    { action: { tool: 'done', args: { summary: 'styled (lying)' } } },
+    { action: { tool: 'apply_patch', args: { path: 'index.html', find: 'old', replace: 'new' } } },
+    { action: { tool: 'done', args: { summary: 'styled for real' } } },
+  ]);
+  const r = await runTask(new Kernel({ providers: [fake.descriptor] }), new Tools(work), [fake],
+    { goal: 'Restyle header', taskType: 'graphics', review: false });
+  assert.equal(r.ok, true);
+  assert.ok(r.ledger.some(e => e.type === 'task.fake_done_rejected'));
+  assert.match(readFileSync(join(work, 'index.html'), 'utf8'), /new/);
+});
+
+test('fake-done: explicit noChange justification is the only no-diff exit, ledgered', async () => {
+  const work = mkdtempSync(join(tmpdir(), 'autodev-nochange-'));
+  writeFileSync(join(work, 'package.json'), '{"type":"module","scripts":{"test":"node -e \\"process.exit(0)\\""}}');
+  const fake = new FakeProvider(GROQ_GPT_OSS_120B, [
+    { action: { tool: 'done', args: { summary: 'already correct',
+      noChange: 'Existing implementation already meets the goal; verified by tests.' } } },
+  ]);
+  const r = await runTask(new Kernel({ providers: [fake.descriptor] }), new Tools(work), [fake],
+    { goal: 'Fix it', taskType: 'code', review: false });
+  assert.equal(r.ok, true);
+  assert.ok(r.ledger.some(e => e.type === 'task.no_change_justified'));
+  assert.ok(!r.ledger.some(e => e.type === 'task.fake_done_rejected'));
+});
+
+test('fake-done: patch-then-revert (empty net diff) still rejected', async () => {
+  const work = mkdtempSync(join(tmpdir(), 'autodev-revert-'));
+  writeFileSync(join(work, 'package.json'), '{"type":"module","scripts":{"test":"node -e \\"process.exit(0)\\""}}');
+  writeFileSync(join(work, 'a.js'), 'export const x = 1;\n');
+  const fake = new FakeProvider(GROQ_GPT_OSS_120B, [
+    { action: { tool: 'apply_patch', args: { path: 'a.js', find: 'x = 1', replace: 'x = 2' } } },
+    { action: { tool: 'apply_patch', args: { path: 'a.js', find: 'x = 2', replace: 'x = 1' } } },
+    { action: { tool: 'done', args: { summary: 'changed it (net zero)' } } },
+    { action: { tool: 'done', args: { summary: 'ok fine',
+      noChange: 'Reverted after inspection; original was already correct.' } } },
+  ]);
+  const r = await runTask(new Kernel({ providers: [fake.descriptor] }), new Tools(work), [fake],
+    { goal: 'Change x', taskType: 'code', review: false });
+  assert.equal(r.ok, true);
+  assert.ok(r.ledger.some(e => e.type === 'task.fake_done_rejected'));
+});
+
+test('ledger: provider failure detail + status recorded on fallback', async () => {
+  const flash = new FakeProvider(GEMINI_FLASH, [{ unavailable: true }]);
+  const lite = new FakeProvider(GEMINI_FLASH_LITE, [{ text: 'ok' }]);
+  const k = new Kernel({ providers: [flash.descriptor, lite.descriptor] });
+  const t = k.createTask('x'); k.checkpoint(t, 'start', {});
+  const out = await k.modelStep(t, { ...step, taskType: 'graphics' },
+    (p) => byIdOf(flash, lite)[p.id].call());
+  assert.equal(out.providerId, lite.descriptor.id);
+  const fb = k.ledger(t).find(e => e.type === 'model.fallback');
+  assert.equal(fb.payload.reason, 'provider_unavailable');
+  assert.match(fb.payload.errorDetail, /unavailable/);
+  assert.ok('status' in fb.payload);
 });

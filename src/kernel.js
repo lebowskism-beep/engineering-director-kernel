@@ -520,6 +520,7 @@ export class Kernel {
         if (callAttempted)
           this.log.append(taskId, 'model.usage', { provider: p.id, kind: 'attempt_total',
             usageTokens: actualUsage, outcome: err.code ?? 'error', subcalls: subUsage,
+            errorDetail: String(err.message ?? '').slice(0, 500), status: err.status ?? null,
             estimatedTokens: step.estimatedTokens, attempt });
         if (reserved && actualUsage != null)
           this.log.reconcileQuota(p.id, actualUsage - step.estimatedTokens);
@@ -546,7 +547,8 @@ export class Kernel {
         if (['timeout', 'malformed_output', 'provider_unavailable'].includes(err.code))
           this.log.setCooldown(p.id, err.retryAfterMs ?? 30_000);
         const cp = this.lastCheckpoint(taskId);
-        this.log.append(taskId, 'model.fallback', { from: p.id, reason: err.code, taskType: step.taskType, chainPosition: chosen.chainPosition, checkpoint: cp?.id ?? null, attempt });
+        this.log.append(taskId, 'model.fallback', { from: p.id, reason: err.code, taskType: step.taskType, chainPosition: chosen.chainPosition, checkpoint: cp?.id ?? null, attempt,
+          errorDetail: String(err.message ?? '').slice(0, 500), status: err.status ?? null });
       }
     }
     throw new KernelError('fallback_exhausted', 'Fallback budget exhausted; state preserved at checkpoint', { cause: lastErr?.code });

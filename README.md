@@ -131,7 +131,7 @@ kernel daily budget is effective: RPD x ~2k tokens per typical step
 ## Run it
 
 ```sh
-npm test     # 86 tests: routing, gates, quota, fallback, discovery, e2e
+npm test     # 90 tests: routing, gates, quota, fallback, discovery, e2e
 npm run demo # Groq rate-limits -> Nemotron fallback -> planted defect fixed
 npm run live # real acceptance vs examples/synthetic; pool = whichever of
              # GEMINI_API_KEY / GROQ_API_KEY / NVIDIA_API_KEY are in env,
@@ -289,3 +289,7 @@ weights), license checked before anything is added, no copyleft that
 conflicts with MIT output, attribution kept, proprietary edges labeled
 with their libre alternative. Full audit + migration path:
 `autodev-knowledge/FOSS.md`.
+
+## Fake-done gate + provider error detail (2026-12-25)
+
+Build tasks (`graphics/design/ui/visual/code/execution/game/app/website/mobile/windows/feature/fix/build`, or `requireChange:true`) cannot claim `done` with an empty net diff: verification rejects it (`task.fake_done_rejected`) and feeds back exact correction. The only no-diff exit is an explicit `done.args.noChange` justification, ledgered as `task.no_change_justified`. Patch-then-revert is still empty diff. Provider failures ledger `errorDetail` + `status` on `model.fallback`/`model.usage` — no more status-0 mystery `provider_unavailable`. Gemini Flash observed hanging >120s on trivial prompts while Flash-Lite answered ~1s on same endpoint/key (scarce-quota hang, not model-id/endpoint); bridge bounds Flash to 45s/2048 tokens and falls back fast. Graphics tasks are scaffold-first in the bridge: house-token `index.html` pre-created with one marked edit section, model patches only inside markers.
