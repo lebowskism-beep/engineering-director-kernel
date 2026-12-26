@@ -86,7 +86,7 @@ kernel daily budget is effective: RPD x ~2k tokens per typical step
 ## Run it
 
 ```sh
-npm test     # 30 tests: routing, gates, quota, fallback, escalation, restart-resume, adapter, e2e
+npm test     # 38 tests: routing, gates, quota, fallback, escalation, restart-resume, adapter, e2e
 npm run demo # Groq rate-limits -> Nemotron fallback -> planted defect fixed
 npm run live # real acceptance vs examples/synthetic; pool = whichever of
              # GEMINI_API_KEY / GROQ_API_KEY / NVIDIA_API_KEY are in env
@@ -118,3 +118,20 @@ it; `find:""` creates a new file). `rollbackTask(kernel, tools, taskId)`
 deletes exactly that task's changes — modified files restored, created
 files removed — and logs `task.rolled_back` with the file lists. Rollback
 is idempotent and works from the ledger after a restart.
+
+## Delegate / subagents
+
+The agent tool `delegate {goal, taskType?, maxSteps?, maxTokens?, write?}`
+spawns a bounded subagent: its own task id and ledger branch, step budget
+(default 4, max 8) and token budget (default 10k), **read-only by default**
+(`apply_patch` denied unless the parent explicitly grants `write:true`),
+**depth cap 1** (subagents cannot delegate), max 3 concurrent (execution is
+sequential; the cap is a hard guard). Routing/quota are inherited through the
+same proven-role table — no ranking — and the parent's `AbortSignal`
+propagates, so stop stops the subagent too. It returns
+`{childTaskId, ok, summary, usageTokens, filesRead, evidence:[ledger seqs]}`;
+the parent ledger records `task.delegated` + `task.delegation_result`, and a
+subagent failure is isolated as a result, not parent death. Write-granted
+subagent changes are mirrored into the parent ledger (`file.changed` with
+`viaDelegate`), so parent rollback deletes them too. Earns its quota for
+exploration, review, and isolated failure — not sequential coding steps.

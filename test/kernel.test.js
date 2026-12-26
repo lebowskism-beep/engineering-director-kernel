@@ -514,3 +514,98 @@ test('rollback: idempotent — second rollback changes nothing', async () => {
   assert.equal(readFileSync(join(work, 'src/tasks.js'), 'utf8'), content);
   assert.equal(kernel.ledger(taskId).filter(e => e.type === 'task.rolled_back').length, 1);
 });
+
+// --- Delegate / subagents ------------------------------------------------
+const delegateWork = () => {
+  const work = mkdtempSync(join(tmpdir(), 'autodev-delegate-'));
+  writeFileSync(join(work, 'package.json'),
+    JSON.stringify({ type: 'module', scripts: { test: 'node -e "process.exit(0)"' } }));
+  writeFileSync(join(work, 'a.js'), 'export const answer = 42;\n');
+  return work;
+};
+const delegateRun = (script) => {
+  const fake = new FakeProvider(GROQ_GPT_OSS_120B, script);
+  const kernel = new Kernel({ providers: [fake.descriptor] });
+  const tools = new Tools(delegateWork());
+  return { fake, kernel, tools, run: () => runTask(kernel, tools, [fake], { goal: 'parent goal' }) };
+};
+
+test('delegate: read-only subagent explores, returns summary + evidence, parent ledger records it', async () => {
+  const { kernel, run } = delegateRun([
+    { action: { tool: 'delegate', args: { goal: 'What is in a.js?' } } },
+    { action: { tool: 'read_file', args: { path: 'a.js' } } },
+    { action: { tool: 'done', args: { summary: 'a.js exports answer = 42' } } },
+    { action: { tool: 'done', args: { summary: 'parent done' } } },
+  ]);
+  const res = await run();
+  assert.equal(res.ok, true);
+  const delegated = res.ledger.find(e => e.type === 'task.delegated');
+  assert.ok(delegated); assert.equal(delegated.payload.write, false);
+  const result = res.ledger.find(e => e.type === 'task.delegation_result');
+  assert.equal(result.payload.ok, true);
+  assert.equal(result.payload.summary, 'a.js exports answer = 42');
+  assert.deepEqual(result.payload.filesRead, ['a.js']);
+  assert.ok(result.payload.usageTokens > 0);
+  assert.ok(result.payload.evidence.length > 0);
+  // Child has its own ledger branch.
+  const child = kernel.ledger(result.payload.childTaskId);
+  assert.ok(child.some(e => e.type === 'task.completed' && e.payload.parentTaskId === res.taskId));
+});
+
+test('delegate: write denied by default, file untouched', async () => {
+  const { kernel, tools, run } = delegateRun([
+    { action: { tool: 'delegate', args: { goal: 'change a.js' } } },
+    { action: { tool: 'apply_patch', args: { path: 'a.js', find: '42', replace: '43' } } },
+    { action: { tool: 'done', args: { summary: 'write was denied' } } },
+    { action: { tool: 'done', args: { summary: 'parent done' } } },
+  ]);
+  const res = await run();
+  assert.equal(res.ok, true);
+  assert.equal(readFileSync(join(tools.root, 'a.js'), 'utf8'), 'export const answer = 42;\n');
+  const childId = res.ledger.find(e => e.type === 'task.delegation_result').payload.childTaskId;
+  assert.ok(kernel.ledger(childId).some(e => e.type === 'action.failed' && e.payload.code === 'write_denied'));
+});
+
+test('delegate: depth cap 1 — subagent cannot delegate', async () => {
+  const { kernel, run } = delegateRun([
+    { action: { tool: 'delegate', args: { goal: 'outer' } } },
+    { action: { tool: 'delegate', args: { goal: 'inner' } } },
+    { action: { tool: 'done', args: { summary: 'could not delegate further' } } },
+    { action: { tool: 'done', args: { summary: 'parent done' } } },
+  ]);
+  const res = await run();
+  assert.equal(res.ok, true);
+  assert.equal(res.ledger.filter(e => e.type === 'task.delegated').length, 1);
+  const childId = res.ledger.find(e => e.type === 'task.delegation_result').payload.childTaskId;
+  assert.ok(kernel.ledger(childId).some(e => e.type === 'action.failed' && e.payload.code === 'delegate_depth'));
+  assert.ok(!kernel.ledger(childId).some(e => e.type === 'task.delegated'));
+});
+
+test('delegate: token budget cap stops subagent, parent survives', async () => {
+  const { run } = delegateRun([
+    { action: { tool: 'delegate', args: { goal: 'read forever', maxSteps: 8, maxTokens: 100 } } },
+    { action: { tool: 'read_file', args: { path: 'a.js' } }, usageTokens: 100 },
+    { action: { tool: 'done', args: { summary: 'parent done' } } },
+  ]);
+  const res = await run();
+  assert.equal(res.ok, true);
+  const result = res.ledger.find(e => e.type === 'task.delegation_result');
+  assert.equal(result.payload.ok, false);
+  assert.equal(result.payload.budgetExhausted, true);
+  assert.match(result.payload.summary, /budget/i);
+});
+
+test('delegate: write granted patches; parent rollback deletes subagent changes', async () => {
+  const { kernel, tools, run } = delegateRun([
+    { action: { tool: 'delegate', args: { goal: 'bump answer', write: true } } },
+    { action: { tool: 'apply_patch', args: { path: 'a.js', find: '42', replace: '43' } } },
+    { action: { tool: 'done', args: { summary: 'bumped to 43' } } },
+    { action: { tool: 'done', args: { summary: 'parent done' } } },
+  ]);
+  const res = await run();
+  assert.equal(res.ok, true);
+  assert.match(readFileSync(join(tools.root, 'a.js'), 'utf8'), /43/);
+  const rb = rollbackTask(kernel, tools, res.taskId);
+  assert.deepEqual(rb.restored, ['a.js']);
+  assert.equal(readFileSync(join(tools.root, 'a.js'), 'utf8'), 'export const answer = 42;\n');
+});
