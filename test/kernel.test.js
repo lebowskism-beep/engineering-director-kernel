@@ -13,6 +13,7 @@ import { FakeProvider, GroqProvider, NemotronProvider, GeminiFlashLiteProvider, 
   livePool, poolDescriptors, GEMINI_FLASH_LITE, GEMINI_FLASH, GROQ_GPT_OSS_120B, NVIDIA_NEMOTRON } from '../src/providers.js';
 import { runTask, parseActions, validateAction, GRAPHICS_SYSTEM, isGraphicsTask } from '../src/agent.js';
 import { narrate } from '../src/narrate.js';
+import { knowledgeFor, KNOWLEDGE_DIGEST, KNOWLEDGE_SLICES, estimateTokens } from '../src/knowledge.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const step = { taskType: 'implement', dataClass: 'public', needsTools: true, needsStructured: true, contextTokens: 4000, estimatedTokens: 1500 };
@@ -1251,4 +1252,24 @@ test('discovery: CLI discover bare form (no --registry) takes the file arg', () 
   assert.equal(run.status, 0, run.stderr);
   assert.match(run.stdout, /New model joined the pool: acme\/acme-coder-1/);
   assert.equal(loadRegistry(registryPath).models.length, 1);
+});
+
+test('knowledge: digest+slices within 1500-token budget, wired by taskType', async () => {
+  for (const t of [null, 'game', 'app', 'website', 'code', 'graphics', 'ui', 'execution'])
+    assert.ok(estimateTokens(knowledgeFor(t)) <= 1500, `${t} over budget`);
+  assert.match(KNOWLEDGE_DIGEST, /Evidence or it didn't happen/);
+  assert.match(knowledgeFor('game'), /GAME SLICE/);
+  assert.match(knowledgeFor('ui'), /GRAPHICS SLICE/); // alias
+  assert.equal(knowledgeFor('nope'), KNOWLEDGE_DIGEST); // unknown -> core only
+  assert.deepEqual(Object.keys(KNOWLEDGE_SLICES).sort(), ['app', 'code', 'game', 'graphics', 'website']);
+  // Wired: a game task's system prompt carries digest + game slice.
+  const dir = mkdtempSync(join(tmpdir(), 'k-know-'));
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ type: 'module', scripts: { test: 'node --test' } }));
+  writeFileSync(join(dir, 'x.test.js'), "import {test} from 'node:test'; test('ok',()=>{});\n");
+  const fake = new FakeProvider(GROQ_GPT_OSS_120B, [{ action: { tool: 'done', args: { summary: 'ok' } } }]);
+  const k = new Kernel({ providers: [fake.descriptor] });
+  const r = await runTask(k, new Tools(dir), [fake], { goal: 'make a game', taskType: 'game', maxSteps: 2 });
+  assert.equal(r.ok, true);
+  assert.match(fake.requests[0].req.system, /AUTODEV PLAYBOOK/);
+  assert.match(fake.requests[0].req.system, /GAME SLICE/);
 });

@@ -243,3 +243,7 @@ scripted fake providers (57 tests):
   calls; delegate passes its own), narration + prompt warning at 70%,
   clean stop at cap with checkpoint preserved; queued salvaged actions
   drain free at cap.
+
+## Knowledge digest
+
+Every task prompt carries the distilled AutoDev playbook (`src/knowledge.js`, core + task-type slice for game/app/website/code/graphics, <=1500 tokens): evidence-or-it-didnt-happen, small verified steps, architecture, APIs/quota, security, mobile-first UI, games, deployment, pitfalls with fixes. Full reference: `autodev-knowledge/PLAYBOOK.md` + `checklists.md` (preflight/beauty/security/ship gates).

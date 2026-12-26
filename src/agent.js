@@ -4,6 +4,8 @@
 import { KernelError } from './kernel.js';
 import { narrate } from './narrate.js';
 import { repoMap, trimObservation, compactHistory, actionKey } from './efficiency.js';
+import { knowledgeFor } from './knowledge.js';
+export { knowledgeFor, KNOWLEDGE_DIGEST, KNOWLEDGE_SLICES } from './knowledge.js';
 export { repoMap, trimObservation, compactHistory } from './efficiency.js';
 export { narrate } from './narrate.js';
 
@@ -148,7 +150,7 @@ async function runTaskInner(kernel, tools, adapters, { goal, dataClass = 'public
   };
   const queue = []; // salvaged extra actions from a bundled reply, in order
   const filesRead = [];
-  const system = SYSTEM + (isGraphicsTask(taskType) ? GRAPHICS_SYSTEM : '') + (depth >= 1 ? '\nYou are a subagent: delegate is unavailable to you.' : '') + (!write ? '\nYou are READ-ONLY: apply_patch will be denied. Explore and report via done summary.' : '');
+  const system = SYSTEM + knowledgeFor(taskType) + (isGraphicsTask(taskType) ? GRAPHICS_SYSTEM : '') + (depth >= 1 ? '\nYou are a subagent: delegate is unavailable to you.' : '') + (!write ? '\nYou are READ-ONLY: apply_patch will be denied. Explore and report via done summary.' : '');
 
   // Bounded subagent: own task/ledger branch, step+token budget, read-only
   // unless write granted, depth cap 1, max 3 concurrent (execution here is
