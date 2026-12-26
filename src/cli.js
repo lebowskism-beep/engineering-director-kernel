@@ -72,9 +72,10 @@ if (mode === 'demo') {
   // model without its key joins dormant. Report per candidate.
   const args = process.argv.slice(3);
   const regIdx = args.indexOf('--registry');
-  const registryPath = regIdx !== -1 ? args[regIdx + 1] : DEFAULT_REGISTRY_PATH;
-  const file = args.find((a, i) => !a.startsWith('--') && i !== regIdx + 1);
-  if (!file) { console.error('Usage: node src/cli.js discover <candidates.json> [--registry <path>]'); process.exit(2); }
+  const registryPath = regIdx !== -1 ? args[regIdx + 1]
+    : process.env.AUTODEV_REGISTRY || DEFAULT_REGISTRY_PATH;
+  const file = args.find((a, i) => !a.startsWith('--') && !(regIdx !== -1 && i === regIdx + 1));
+  if (!file || !registryPath) { console.error('Usage: node src/cli.js discover <candidates.json> [--registry <path>]'); process.exit(2); }
   let data;
   try { data = JSON.parse(readFileSync(file, 'utf8')); }
   catch (err) { console.error(`Cannot read candidates: ${err.message}`); process.exit(2); }

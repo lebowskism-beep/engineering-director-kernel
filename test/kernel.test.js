@@ -332,7 +332,7 @@ test('selection favors flash-lite for summarization, preserves scarce flash', ()
 });
 
 test('live pool = whichever keys exist, no default model', () => {
-  const ids = (env) => livePool(env).map(a => a.descriptor.id);
+  const ids = (env) => livePool(env, { includeRegistry: false }).map(a => a.descriptor.id); // built-ins only; registry covered separately
   assert.deepEqual(ids({}), []);
   assert.deepEqual(ids({ GEMINI_API_KEY: 'x' }), [GEMINI_FLASH_LITE.id, GEMINI_FLASH.id]);
   assert.deepEqual(ids({ GROQ_API_KEY: 'x' }), [GROQ_GPT_OSS_120B.id]);
@@ -1206,4 +1206,19 @@ test('discovery: CLI discover validates, integrates, reports, rejects', () => {
   const again = spawnSync(process.execPath, [cli, 'discover', file, '--registry', registryPath],
     { encoding: 'utf8', env: { ...process.env, ACME_API_KEY: '' } });
   assert.match(again.stdout, /already in the pool — no-op/);
+});
+
+test('discovery: CLI discover bare form (no --registry) takes the file arg', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'k-discover-bare-'));
+  const registryPath = join(dir, 'models.json');
+  const file = join(dir, 'candidates.json');
+  writeFileSync(file, JSON.stringify([candidate()]));
+  const cli = join(here, '../src/cli.js');
+  // Bare form: file is the only arg; AUTODEV_REGISTRY isolates the
+  // default registry so the test never touches the real models.json.
+  const run = spawnSync(process.execPath, [cli, 'discover', file],
+    { encoding: 'utf8', env: { ...process.env, ACME_API_KEY: '', AUTODEV_REGISTRY: registryPath } });
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /New model joined the pool: acme\/acme-coder-1/);
+  assert.equal(loadRegistry(registryPath).models.length, 1);
 });

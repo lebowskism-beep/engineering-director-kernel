@@ -1,4 +1,105 @@
 {
   "version": 1,
-  "models": []
+  "models": [
+    {
+      "id": "groq/gpt-oss-20b",
+      "provider": "groq",
+      "baseUrl": "https://api.groq.com/openai/v1",
+      "model": "openai/gpt-oss-20b",
+      "envKey": "GROQ_API_KEY",
+      "free": true,
+      "dataClasses": [
+        "public",
+        "private",
+        "sensitive"
+      ],
+      "limits": {
+        "rpm": 10,
+        "rpd": 100,
+        "tpm": 8000,
+        "tpd": 200000
+      },
+      "context": 131072,
+      "tools": true,
+      "structured": true,
+      "provenRole": "execution",
+      "evidenceUrl": "https://console.groq.com/docs/rate-limits",
+      "successfulCalls": 0,
+      "integratedAt": "2026-12-26T01:10:26.653Z"
+    },
+    {
+      "id": "groq/qwen3.8-27b",
+      "provider": "groq",
+      "baseUrl": "https://api.groq.com/openai/v1",
+      "model": "qwen/qwen3.8-27b",
+      "envKey": "GROQ_API_KEY",
+      "free": true,
+      "dataClasses": [
+        "public",
+        "private",
+        "sensitive"
+      ],
+      "limits": {
+        "rpm": 10,
+        "rpd": 100,
+        "tpm": 8000,
+        "tpd": 200000
+      },
+      "context": 131072,
+      "tools": true,
+      "structured": true,
+      "provenRole": "code",
+      "evidenceUrl": "https://console.groq.com/docs/rate-limits",
+      "successfulCalls": 0,
+      "integratedAt": "2026-12-26T01:10:26.656Z"
+    },
+    {
+      "id": "sambanova/gpt-oss-120b",
+      "provider": "sambanova",
+      "baseUrl": "https://api.sambanova.ai/v1",
+      "model": "gpt-oss-120b",
+      "envKey": "SAMBANOVA_API_KEY",
+      "free": true,
+      "dataClasses": [
+        "public"
+      ],
+      "limits": {
+        "rpm": 20,
+        "rpd": 20,
+        "tpm": null,
+        "tpd": 200000
+      },
+      "context": 131072,
+      "tools": true,
+      "structured": true,
+      "provenRole": "reasoning",
+      "evidenceUrl": "https://docs.sambanova.ai/docs/en/models/rate-limits",
+      "successfulCalls": 0,
+      "integratedAt": "2026-12-26T01:10:26.657Z"
+    },
+    {
+      "id": "sambanova/gemma-4-31b-it",
+      "provider": "sambanova",
+      "baseUrl": "https://api.sambanova.ai/v1",
+      "model": "gemma-4-31B-it",
+      "envKey": "SAMBANOVA_API_KEY",
+      "free": true,
+      "dataClasses": [
+        "public"
+      ],
+      "limits": {
+        "rpm": 20,
+        "rpd": 20,
+        "tpm": null,
+        "tpd": 200000
+      },
+      "context": 131072,
+      "tools": true,
+      "structured": true,
+      "provenRole": "summarize",
+      "evidenceUrl": "https://docs.sambanova.ai/docs/en/models/rate-limits",
+      "successfulCalls": 0,
+      "integratedAt": "2026-12-26T01:10:26.657Z"
+    }
+  ]
 }
