@@ -25,7 +25,10 @@
       "provenRole": "execution",
       "evidenceUrl": "https://console.groq.com/docs/rate-limits",
       "successfulCalls": 0,
-      "integratedAt": "2026-12-26T01:10:26.653Z"
+      "integratedAt": "2026-12-26T01:10:26.653Z",
+      "libre": false,
+      "openWeight": true,
+      "license": "Apache-2.0"
     },
     {
       "id": "groq/qwen3.8-27b",
@@ -51,7 +54,10 @@
       "provenRole": "code",
       "evidenceUrl": "https://console.groq.com/docs/rate-limits",
       "successfulCalls": 0,
-      "integratedAt": "2026-12-26T01:10:26.656Z"
+      "integratedAt": "2026-12-26T01:10:26.656Z",
+      "libre": false,
+      "openWeight": true,
+      "license": "Apache-2.0"
     },
     {
       "id": "sambanova/gpt-oss-120b",
@@ -75,7 +81,10 @@
       "provenRole": "reasoning",
       "evidenceUrl": "https://docs.sambanova.ai/docs/en/models/rate-limits",
       "successfulCalls": 0,
-      "integratedAt": "2026-12-26T01:10:26.657Z"
+      "integratedAt": "2026-12-26T01:10:26.657Z",
+      "libre": false,
+      "openWeight": true,
+      "license": "Apache-2.0"
     },
     {
       "id": "sambanova/gemma-4-31b-it",
@@ -99,7 +108,10 @@
       "provenRole": "summarize",
       "evidenceUrl": "https://docs.sambanova.ai/docs/en/models/rate-limits",
       "successfulCalls": 0,
-      "integratedAt": "2026-12-26T01:10:26.657Z"
+      "integratedAt": "2026-12-26T01:10:26.657Z",
+      "libre": false,
+      "openWeight": true,
+      "license": "Gemma Terms of Use"
     }
   ]
 }

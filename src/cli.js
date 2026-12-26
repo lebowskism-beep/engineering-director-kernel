@@ -10,7 +10,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Kernel, EventLog } from './kernel.js';
 import { Tools } from './tools.js';
-import { FakeProvider, livePool, GROQ_GPT_OSS_120B, GEMINI_FLASH_LITE } from './providers.js';
+import { FakeProvider, livePoolProbed, GROQ_GPT_OSS_120B, GEMINI_FLASH_LITE } from './providers.js';
 import { runTask } from './agent.js';
 import { integrateCandidate, DEFAULT_REGISTRY_PATH } from './discovery.js';
 
@@ -42,9 +42,10 @@ if (mode === 'demo') {
   const { ok, ledger } = await runTask(kernel, new Tools(work), [groq, lite], { goal: GOAL, onEvent: (t) => console.log(`› ${t}`) });
   report(ok, ledger, 'DEMO PASS: fallback + checkpoint restart + planted defect fixed + tests green.');
 } else if (mode === 'live') {
-  const adapters = livePool();
+  const adapters = await livePoolProbed(); // + local Ollama when reachable (no key, libre)
   if (!adapters.length) {
-    console.error('live mode needs at least one provider key in the environment:');
+    console.error('live mode needs a provider: a free-tier key, or local Ollama running (no key):');
+    console.error('  Ollama        local libre route, http://localhost:11434 (OLLAMA_MODEL to pick)');
     console.error('  GEMINI_API_KEY  Google Gemini free tier (Flash-Lite + Flash)');
     console.error('  GROQ_API_KEY    Groq free tier (GPT-OSS 120B)');
     console.error('  NVIDIA_API_KEY  NVIDIA Nemotron Lightning (execution layer, trial terms)');

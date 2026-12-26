@@ -10,7 +10,8 @@ import { validateCandidate, integrateCandidate, loadRegistry, registryDescriptor
   QUARANTINE_SUCCESSES } from '../src/discovery.js';
 import { Tools } from '../src/tools.js';
 import { FakeProvider, GroqProvider, NemotronProvider, GeminiFlashLiteProvider, GeminiFlashProvider,
-  livePool, poolDescriptors, GEMINI_FLASH_LITE, GEMINI_FLASH, GROQ_GPT_OSS_120B, NVIDIA_NEMOTRON } from '../src/providers.js';
+  OllamaProvider, probeOllama, livePool, livePoolProbed, poolDescriptors,
+  GEMINI_FLASH_LITE, GEMINI_FLASH, GROQ_GPT_OSS_120B, NVIDIA_NEMOTRON, OLLAMA_LOCAL } from '../src/providers.js';
 import { runTask, parseActions, validateAction, GRAPHICS_SYSTEM, isGraphicsTask } from '../src/agent.js';
 import { narrate } from '../src/narrate.js';
 import { knowledgeFor, KNOWLEDGE_DIGEST, KNOWLEDGE_SLICES, estimateTokens } from '../src/knowledge.js';
@@ -1286,4 +1287,66 @@ test('knowledge: digest+slices within 1500-token budget, wired by taskType', asy
   assert.equal(r.ok, true);
   assert.match(fake.requests[0].req.system, /AUTODEV PLAYBOOK/);
   assert.match(fake.requests[0].req.system, /GAME SLICE/);
+});
+
+
+test('foss: ollama local libre route dormant until reachable, no key needed', async () => {
+  assert.equal(OLLAMA_LOCAL.libre, true);
+  assert.equal(OLLAMA_LOCAL.free, true);
+  assert.equal(OLLAMA_LOCAL.dormant, true); // config-visible, never selected blind
+  assert.deepEqual(OLLAMA_LOCAL.dataClasses, ['public', 'private', 'sensitive']);
+  assert.ok(poolDescriptors({}).some(d => d.id === 'ollama/local' && d.dormant));
+  // Dormant = ineligible even for sensitive work it could serve.
+  const log = new EventLog();
+  const { chosen, reasons } = selectProvider([OLLAMA_LOCAL], { ...step, dataClass: 'sensitive' }, log);
+  assert.equal(chosen, null);
+  assert.ok(reasons[0].fail.includes('dormant_no_key'));
+  // Probe: unreachable -> stays out of live pool; reachable -> joins awake.
+  const down = async () => { throw new Error('ECONNREFUSED'); };
+  assert.equal(await probeOllama({ fetchFn: down }), false);
+  assert.ok(!(await livePoolProbed({}, { fetchFn: down })).some(a => a.descriptor.id === 'ollama/local'));
+  const up = async (url) => { assert.match(url, /localhost:11434\/api\/tags$/); return { ok: true }; };
+  assert.equal(await probeOllama({ fetchFn: up }), true);
+  const pool = await livePoolProbed({}, { fetchFn: up });
+  const ollama = pool.find(a => a.descriptor.id === 'ollama/local');
+  assert.ok(ollama && ollama.descriptor.dormant === false && ollama.apiKeyEnv === null);
+  // No-auth call: no authorization header, OpenAI-compatible shape.
+  let seen;
+  const p = new OllamaProvider({ fetchFn: async (url, init) => { seen = { url, init };
+    return { ok: true, headers: { get: () => null },
+      json: async () => ({ choices: [{ message: { content: 'hi' } }], usage: { total_tokens: 3 } }) }; } });
+  assert.equal((await p.call({ system: 's', prompt: 'p' })).text, 'hi');
+  assert.equal(seen.url, 'http://localhost:11434/v1/chat/completions');
+  assert.equal(seen.init.headers.authorization, undefined);
+  // OLLAMA_ENABLED=0 never probes.
+  assert.ok(!(await livePoolProbed({ OLLAMA_ENABLED: '0' }, { fetchFn: up }))
+    .some(a => a.descriptor.id === 'ollama/local'));
+});
+
+test('foss: discovery libre/open-weight preference in quarantine ordering', () => {
+  const base = { discovered: true, free: true, dataClasses: ['public'], tools: true, structured: true,
+    contextTokens: 131072, dailyTokenLimit: null, limits: { rpm: 10 }, provenRole: 'code',
+    successfulCalls: 0, quarantineRequired: 5 };
+  const prop = { ...base, id: 'acme/prop-1', family: 'acme', libre: false, openWeight: false };
+  const libre = { ...base, id: 'acme/libre-1', family: 'acme', libre: true, openWeight: true, license: 'Apache-2.0' };
+  const log = new EventLog();
+  // Both quarantined (fallback-only): libre orders first.
+  const { ranked } = selectProvider([prop, libre], step, log);
+  assert.deepEqual(ranked.map(r => r.provider.id), ['acme/libre-1', 'acme/prop-1']);
+  // Promoted (quarantine served): appended chain position, libre first,
+  // primaries never displaced.
+  const promoted = [prop, libre].map(d => ({ ...d, successfulCalls: 5 }));
+  const chain = chainFor(step, promoted, null);
+  assert.ok(chain.indexOf('acme/libre-1') < chain.indexOf('acme/prop-1'));
+  assert.equal(chain[0], NVIDIA_NEMOTRON.id);
+  // Candidate gates accept + preserve the FOSS fields, reject junk.
+  const c = candidate({ libre: true, openWeight: true, license: 'MIT' });
+  assert.equal(validateCandidate(c).ok, true, JSON.stringify(validateCandidate(c).errors));
+  assert.equal(validateCandidate(candidate({ libre: 'yes' })).ok, false);
+  assert.equal(validateCandidate(candidate({ license: 42 })).ok, false);
+  // Digest carries the FOSS-first rule within budget.
+  assert.match(KNOWLEDGE_DIGEST, /FOSS-first \(gratis\+libre\)/);
+  assert.match(KNOWLEDGE_DIGEST, /check license BEFORE adding/);
+  for (const t of ['game', 'app', 'website', 'code', 'graphics'])
+    assert.ok(estimateTokens(knowledgeFor(t)) <= 1500, `${t} over budget`);
 });

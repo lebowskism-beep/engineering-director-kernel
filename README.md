@@ -1,5 +1,7 @@
 # Engineering Director Kernel
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
 The autodev kernel: one small, boring, provable core that survives rate
 limits and restarts. $0 by design. Evidence or it didn't happen.
 
@@ -39,6 +41,7 @@ limits and restarts. $0 by design. Evidence or it didn't happen.
 | Gemini 3.5 Flash-Lite | `GEMINI_API_KEY` | ~15 RPM / 500 RPD / 250K TPM | public only | volume summarization/classification |
 | Gemini 3.8 Flash | `GEMINI_API_KEY` | ~5 RPM / 20 RPD / 250K TPM | public only | scarce: hard agentic coding, architecture |
 | Groq GPT-OSS 120B | `GROQ_API_KEY` | ~10 RPM / 100 RPD / 8K TPM / 200K TPD | public, private, sensitive | reasoning/tool-calling; only sensitive-eligible member |
+| Ollama (local, libre) | none | own hardware, no quota | public, private, sensitive | free gratis+libre route; dormant until reachable at `localhost:11434` |
 | NVIDIA Nemotron 3.5 Lightning | `NVIDIA_API_KEY` | ~40 RPM reported (trial terms) | public, private | primary workhorse: execution + standard coding |
 
 Pool membership is whichever keys exist; the routing table below decides
@@ -247,3 +250,13 @@ scripted fake providers (57 tests):
 ## Knowledge digest
 
 Every task prompt carries the distilled AutoDev playbook (`src/knowledge.js`, core + task-type slice for game/app/website/code/graphics, <=1500 tokens): evidence-or-it-didnt-happen, small verified steps, architecture, APIs/quota, security, mobile-first UI, games, deployment, pitfalls with fixes. Full reference: `autodev-knowledge/PLAYBOOK.md` + `checklists.md` (preflight/beauty/security/ship gates).
+
+## License — free as in gratis, free as in libre
+
+MIT (see `LICENSE`). Use, copy, modify, publish, sell — keep the
+copyright + permission notice. AutoDev is FOSS-first: libre
+dependencies/tools/models preferred (local Ollama/llama.cpp, open
+weights), license checked before anything is added, no copyleft that
+conflicts with MIT output, attribution kept, proprietary edges labeled
+with their libre alternative. Full audit + migration path:
+`autodev-knowledge/FOSS.md`.

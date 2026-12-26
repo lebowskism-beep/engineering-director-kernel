@@ -267,6 +267,9 @@ export function chainFor(step, providers = [], log = null) {
     && (ROLE_CHAINS[p.provenRole] ?? []).includes(c.taskType)
     && !(log && quarantineState(p, log).active)
     && !(!log && (p.successfulCalls ?? 0) < (p.quarantineRequired ?? QUARANTINE_SUCCESSES)))
+    // FOSS preference: libre/open-weight discoveries first, stable
+    // within tier; primaries are never displaced either way.
+    .sort((a, b) => ((b.libre || b.openWeight) ? 1 : 0) - ((a.libre || a.openWeight) ? 1 : 0))
     .map(p => p.id);
   return [...base, ...appended];
 }
@@ -278,8 +281,11 @@ export function selectProvider(providers, rawStep, log, now = Date.now()) {
   const position = (p) => {
     const i = chain.indexOf(p.id);
     if (i !== -1) return i;
-    // Unlisted = fallback-only; quarantined discoveries go last of all.
-    return chain.length + providers.indexOf(p) + (quarantine.get(p.id)?.active ? providers.length : 0);
+    // Unlisted = fallback-only; quarantined discoveries go last of
+    // all. Within each tier libre/open-weight models order first
+    // (FOSS preference in quarantine ordering).
+    const tier = (quarantine.get(p.id)?.active ? 2 : 0) + ((p.libre || p.openWeight) ? 0 : 1);
+    return chain.length + tier * (providers.length + 1) + providers.indexOf(p);
   };
   const reasons = [];
   const eligible = [];

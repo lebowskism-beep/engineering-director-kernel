@@ -38,6 +38,9 @@ export const DEFAULT_REGISTRY_PATH = join(dirname(fileURLToPath(import.meta.url)
 
 const CANDIDATE_FIELDS = new Set(['id', 'provider', 'baseUrl', 'model', 'envKey', 'free',
   'dataClasses', 'limits', 'context', 'tools', 'structured', 'provenRole', 'evidenceUrl',
+  // FOSS preference data (optional): libre/open-weight models are
+  // ordered first in quarantine + appended chain positions.
+  'libre', 'openWeight', 'license',
   // Registry bookkeeping written by integrateCandidate, tolerated on load:
   'successfulCalls', 'integratedAt']);
 const LIMIT_FIELDS = ['rpm', 'rpd', 'tpm', 'tpd'];
@@ -114,6 +117,10 @@ export function validateCandidate(c) {
   if (typeof c.structured !== 'boolean') errors.push('structured must be a boolean');
   if (!PROVEN_ROLES.includes(c.provenRole))
     errors.push(`provenRole must be one of ${PROVEN_ROLES.join('/')}`);
+  for (const k of ['libre', 'openWeight'])
+    if (c[k] != null && typeof c[k] !== 'boolean') errors.push(`${k} must be a boolean when present`);
+  if (c.license != null && (typeof c.license !== 'string' || !c.license.trim() || c.license.length > 80))
+    errors.push('license must be a short license name like "Apache-2.0" when present');
   if (c.successfulCalls != null && (!Number.isInteger(c.successfulCalls) || c.successfulCalls < 0))
     errors.push('successfulCalls must be a non-negative integer');
   return { ok: errors.length === 0, errors };
@@ -128,6 +135,7 @@ export function normalizeCandidate(c, integratedAt = new Date().toISOString()) {
     limits: Object.fromEntries(LIMIT_FIELDS.map(k => [k, c.limits[k] ?? null])),
     context: c.context, tools: c.tools, structured: c.structured,
     provenRole: c.provenRole, evidenceUrl: c.evidenceUrl,
+    libre: c.libre ?? false, openWeight: c.openWeight ?? false, license: c.license ?? null,
     successfulCalls: c.successfulCalls ?? 0,
     integratedAt: c.integratedAt ?? integratedAt,
   };
@@ -151,6 +159,7 @@ export function candidateToDescriptor(c, env = process.env) {
     discovered: true, source: 'registry', provider: n.provider,
     baseUrl: n.baseUrl, model: n.model, envKey: n.envKey,
     provenRole: n.provenRole, evidenceUrl: n.evidenceUrl,
+    libre: n.libre, openWeight: n.openWeight, license: n.license,
     successfulCalls: n.successfulCalls, quarantineRequired: QUARANTINE_SUCCESSES,
     dormant: !env[n.envKey],
   };

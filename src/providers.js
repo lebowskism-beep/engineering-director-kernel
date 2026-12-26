@@ -17,7 +17,7 @@ import { DEFAULT_REGISTRY_PATH, mergedDescriptors, recordRegistrySuccess } from 
 // budget: RPD x ~2k tokens per typical step, so the daily quota gate
 // respects the request cap approximately.
 export const GEMINI_FLASH_LITE = {
-  id: 'google/gemini-3.5-flash-lite', family: 'gemini', free: true,
+  id: 'google/gemini-3.5-flash-lite', family: 'gemini', free: true, libre: false, openWeight: false,
   // Gemini free tier may train on submitted data: public/synthetic only,
   // never private or sensitive.
   dataClasses: ['public'], tools: true, structured: true,
@@ -25,19 +25,19 @@ export const GEMINI_FLASH_LITE = {
   limits: { rpm: 15, rpd: 500, tpm: 250_000, tpd: null },
 };
 export const GEMINI_FLASH = {
-  id: 'google/gemini-3.8-flash', family: 'gemini', free: true,
+  id: 'google/gemini-3.8-flash', family: 'gemini', free: true, libre: false, openWeight: false,
   dataClasses: ['public'], tools: true, structured: true, // see privacy note above
   contextTokens: 1_048_576, dailyTokenLimit: 40_000, // 20 RPD: scarce, preserve for hard steps
   limits: { rpm: 5, rpd: 20, tpm: 250_000, tpd: null },
 };
 export const GROQ_GPT_OSS_120B = {
-  id: 'groq/gpt-oss-120b', family: 'gpt-oss', free: true,
+  id: 'groq/gpt-oss-120b', family: 'gpt-oss', free: true, libre: false, openWeight: true, weightsLicense: 'Apache-2.0',
   dataClasses: ['public', 'private', 'sensitive'], tools: true, structured: true,
   contextTokens: 131_072, dailyTokenLimit: 200_000,
   limits: { rpm: 10, rpd: 100, tpm: 8_000, tpd: 200_000 },
 };
 export const NVIDIA_NEMOTRON = {
-  id: 'nvidia/nemotron-3.5-lightning-30b-a3b', family: 'nemotron', free: true,
+  id: 'nvidia/nemotron-3.5-lightning-30b-a3b', family: 'nemotron', free: true, libre: false, openWeight: true, weightsLicense: 'NVIDIA Open Model License',
   // NVIDIA trial terms: internal evaluation only — never sensitive data.
   dataClasses: ['public', 'private'], tools: true, structured: true,
   contextTokens: 131_072, dailyTokenLimit: null,
@@ -47,6 +47,23 @@ export const NVIDIA_NEMOTRON = {
   // Kernel warns at 20/min (50%) and switches models at 32/min (80%)
   // until the window resets; never a hard cap on the task.
   limits: { rpm: 40, rpd: null, tpm: null, tpd: null },
+};
+
+// Local libre route: Ollama (MIT runtime) serving an open-weight model
+// on Andrew's own machine. No key, no quota, no data leaves the box —
+// the only route that is free as in gratis AND free as in libre end
+// to end. Dormant until a probe finds it reachable (livePoolProbed);
+// in the pool config from birth so the option is always visible.
+// Default model Qwen2.5-Coder 7B (Apache-2.0 weights); override with
+// OLLAMA_MODEL / OLLAMA_BASE_URL. Model license is the user's pick —
+// prefer Apache-2.0/MIT weights (see autodev-knowledge/FOSS.md).
+export const OLLAMA_LOCAL = {
+  id: 'ollama/local', family: 'ollama', free: true, libre: true, openWeight: true,
+  local: true, weightsLicense: 'Apache-2.0 (default model)',
+  dataClasses: ['public', 'private', 'sensitive'], tools: true, structured: true,
+  contextTokens: 32_768, dailyTokenLimit: null,
+  limits: { rpm: null, rpd: null, tpm: null, tpd: null }, // own hardware: no quota
+  dormant: true, dormantReason: 'ollama_unreachable',
 };
 
 /** Scripted provider for deterministic tests and the demo. */
@@ -71,21 +88,21 @@ export class FakeProvider {
 /** Any OpenAI-compatible chat-completions endpoint, as pure config. */
 export class OpenAICompatibleProvider {
   constructor({ descriptor, baseUrl, model, apiKeyEnv, fetchFn = fetch, timeoutMs = 60_000, maxTokens = null }) {
-    if (!descriptor || !baseUrl || !model || !apiKeyEnv)
-      throw new KernelError('provider_config', 'descriptor, baseUrl, model, apiKeyEnv are required');
+    if (!descriptor || !baseUrl || !model)
+      throw new KernelError('provider_config', 'descriptor, baseUrl, model are required (apiKeyEnv null = no-auth local route)');
     this.descriptor = descriptor; this.baseUrl = baseUrl.replace(/\/+$/, '');
     this.model = model; this.apiKeyEnv = apiKeyEnv; this.fetchFn = fetchFn; this.timeoutMs = timeoutMs;
     this.maxTokens = maxTokens;
   }
   async call({ system, prompt, maxTokens }, { signal } = {}) {
-    const apiKey = process.env[this.apiKeyEnv];
-    if (!apiKey) throw new KernelError('missing_credentials', `${this.apiKeyEnv} not set in environment`);
+    const apiKey = this.apiKeyEnv ? process.env[this.apiKeyEnv] : null;
+    if (this.apiKeyEnv && !apiKey) throw new KernelError('missing_credentials', `${this.apiKeyEnv} not set in environment`);
     const timeout = AbortSignal.timeout(this.timeoutMs);
     let res;
     try {
       res = await this.fetchFn(`${this.baseUrl}/chat/completions`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: `Bearer ${apiKey}` },
+        headers: { 'content-type': 'application/json', ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}) },
         body: JSON.stringify({ model: this.model,
           ...((maxTokens ?? this.maxTokens) ? { max_tokens: maxTokens ?? this.maxTokens } : {}),
           messages: [{ role: 'system', content: system }, { role: 'user', content: prompt }] }),
@@ -160,7 +177,27 @@ export class GeminiFlashProvider extends OpenAICompatibleProvider {
   }
 }
 
-export const BUILTIN_DESCRIPTORS = [GEMINI_FLASH_LITE, GEMINI_FLASH, GROQ_GPT_OSS_120B, NVIDIA_NEMOTRON];
+
+/** Ollama local = config. Env: OLLAMA_BASE_URL, OLLAMA_MODEL; no key. */
+export class OllamaProvider extends OpenAICompatibleProvider {
+  constructor(opts = {}) {
+    super({ descriptor: { ...OLLAMA_LOCAL, dormant: false }, apiKeyEnv: null,
+      baseUrl: process.env.OLLAMA_BASE_URL ?? 'http://localhost:11434/v1',
+      model: process.env.OLLAMA_MODEL ?? 'qwen2.5-coder:7b', ...opts });
+  }
+}
+
+/** Is a local Ollama reachable? Short probe of /api/tags; never throws. */
+export async function probeOllama({ baseUrl = process.env.OLLAMA_BASE_URL ?? 'http://localhost:11434/v1',
+  fetchFn = fetch, timeoutMs = 1500 } = {}) {
+  const root = baseUrl.replace(/\/+$/, '').replace(/\/v1$/, '');
+  try {
+    const res = await fetchFn(`${root}/api/tags`, { signal: AbortSignal.timeout(timeoutMs) });
+    return res.ok;
+  } catch { return false; }
+}
+
+export const BUILTIN_DESCRIPTORS = [GEMINI_FLASH_LITE, GEMINI_FLASH, GROQ_GPT_OSS_120B, NVIDIA_NEMOTRON, OLLAMA_LOCAL];
 
 /**
  * Pool descriptors = built-ins merged with the models.json registry
@@ -194,6 +231,26 @@ export function livePool(env = process.env, { registryPath = DEFAULT_REGISTRY_PA
       adapters.push(new OpenAICompatibleProvider(
         { descriptor: d, baseUrl: d.baseUrl, model: d.model, apiKeyEnv: d.envKey }));
     }
+  }
+  return adapters;
+}
+
+/**
+ * Live pool + local libre route: probes Ollama (unless
+ * OLLAMA_ENABLED=0) and joins it awake only when reachable; otherwise
+ * it stays dormant in poolDescriptors — visible, never selected.
+ * Explicit OLLAMA_BASE_URL in env counts as Andrew asserting the
+ * route, but the probe still decides (unreachable = dormant).
+ */
+export async function livePoolProbed(env = process.env, opts = {}) {
+  const adapters = livePool(env, opts);
+  if (env.OLLAMA_ENABLED !== '0') {
+    const reachable = await probeOllama({
+      baseUrl: env.OLLAMA_BASE_URL ?? 'http://localhost:11434/v1',
+      fetchFn: opts.fetchFn ?? fetch, timeoutMs: opts.probeTimeoutMs ?? 1500 });
+    if (reachable) adapters.push(new OllamaProvider(
+      { baseUrl: env.OLLAMA_BASE_URL ?? 'http://localhost:11434/v1',
+        model: env.OLLAMA_MODEL ?? 'qwen2.5-coder:7b' }));
   }
   return adapters;
 }
