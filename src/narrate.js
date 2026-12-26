@@ -68,7 +68,12 @@ export function narrate(event) {
       const n = (p.restored?.length ?? 0) + (p.removed?.length ?? 0);
       return `Rolled back ${n} file${n === 1 ? '' : 's'} — changes deleted`;
     }
-    case 'task.budget_exhausted': return 'Out of token budget — stopping here';
+    case 'task.budget_warning': return 'Most of the budget used — wrapping up efficiently';
+    case 'task.budget_exhausted': return 'Budget cap reached — stopped cleanly, work preserved';
+    case 'action.loop_detected': return 'Caught it repeating itself — redirecting';
+    case 'task.loop_stopped': return 'Stopped a loop instead of burning more calls';
+    case 'action.deduped': return null; // silent saving
+    case 'task.auto_verified': return p.testsOk ? 'Tests passed ✓' : "Tests didn't pass yet — figuring out why";
     case 'task.step_budget_exhausted': return 'Ran out of steps — stopping here';
     default: return null; // checkpoints, step.*, model.responded/escalated, task.delegated…
   }

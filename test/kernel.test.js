@@ -791,3 +791,130 @@ test('feedback: invalid tool/args gets specific feedback, next step debug, task 
   const types = ledger.filter(e => e.type === 'model.selected').map(e => e.payload.taskType);
   assert.deepEqual(types, ['plan', 'debug', 'debug', 'execution']);
 });
+
+// --- Efficiency: fewer failed runs, fewer burned calls -------------------
+import { repoMap, trimObservation, compactHistory } from '../src/efficiency.js';
+const capturePrompts = (fake) => {
+  const prompts = []; const orig = fake.call.bind(fake);
+  fake.call = async (req, opts) => { prompts.push(req.prompt); return orig(req, opts); };
+  return prompts;
+};
+
+test('efficiency: repo-map packet in first prompt only, capped, with snippets + test command', async () => {
+  const work = syntheticWork();
+  const packet = repoMap(new Tools(work), 'Reject empty titles in src/tasks.js', { cap: 500 });
+  assert.ok(packet.length <= 520);
+  assert.match(packet, /Repo map \(\d+ files, test command: npm test/);
+  assert.match(packet, /src\/tasks\.js/);
+  assert.match(packet, /title/); // goal-relevant snippet, no exploration needed
+  const fake = new FakeProvider(GROQ_GPT_OSS_120B, [{ action: FIX }, { action: { tool: 'done' } }]);
+  const prompts = capturePrompts(fake);
+  const kernel = new Kernel({ providers: [fake.descriptor] });
+  const { ok } = await runTask(kernel, new Tools(work), [fake], { goal: 'Reject empty titles in src/tasks.js' });
+  assert.equal(ok, true);
+  assert.match(prompts[0], /Repo map/);
+  assert.doesNotMatch(prompts[1], /Repo map/); // not re-sent every step
+});
+
+test('efficiency: loop detection corrects repeat, stops third identical action', async () => {
+  const work = delegateWork();
+  const fake = new FakeProvider(GROQ_GPT_OSS_120B, [
+    { action: { tool: 'run_tests', args: {} } },
+    { action: { tool: 'run_tests', args: {} } }, // repeat -> correction, not executed
+    { action: { tool: 'run_tests', args: {} } }, // third -> clean loop stop
+    { action: { tool: 'done' } },
+  ]);
+  const prompts = capturePrompts(fake);
+  const kernel = new Kernel({ providers: [fake.descriptor] });
+  const res = await runTask(kernel, new Tools(work), [fake], { goal: 'loop test', maxSteps: 8 });
+  assert.equal(res.ok, false); assert.equal(res.loopDetected, true);
+  assert.equal(fake.calls, 3); // stopped instead of burning remaining steps
+  assert.ok(res.ledger.some(e => e.type === 'action.loop_detected'));
+  assert.ok(res.ledger.some(e => e.type === 'task.loop_stopped'));
+  assert.match(prompts[2], /LOOP: you already did run_tests/);
+});
+
+test('efficiency: same failed patch anchor twice -> correction with exact text, third stops', async () => {
+  const work = syntheticWork();
+  const bad = { tool: 'apply_patch', args: { path: 'src/tasks.js', find: 'nonexistent anchor xyz', replace: 'x' } };
+  const fake = new FakeProvider(GROQ_GPT_OSS_120B,
+    [{ action: bad }, { action: bad }, { action: bad }, { action: { tool: 'done' } }]);
+  const prompts = capturePrompts(fake);
+  const kernel = new Kernel({ providers: [fake.descriptor] });
+  const res = await runTask(kernel, new Tools(work), [fake], { goal: 'patch loop', maxSteps: 8 });
+  assert.equal(res.ok, false); assert.equal(res.loopDetected, true);
+  assert.equal(fake.calls, 3);
+  assert.match(prompts[2], /LOOP: that exact patch anchor failed 2 times/);
+  assert.match(prompts[2], /createTask/); // exact current file text supplied
+});
+
+test('efficiency: dedupe cached reads + queued salvaged dupes dropped', async () => {
+  const work = delegateWork();
+  const bundled = '{"tool":"read_file","args":{"path":"a.js"}}\n' +
+    '{"tool":"read_file","args":{"path":"a.js"}}\n' + // queued dupe: dropped
+    '{"tool":"search","args":{"pattern":"answer"}}';
+  const fake = new FakeProvider(GROQ_GPT_OSS_120B, [
+    { text: bundled },
+    { action: { tool: 'read_file', args: { path: 'a.js' } } }, // cached, not re-executed
+    { action: { tool: 'done', args: { summary: 'seen it' } } },
+  ]);
+  const prompts = capturePrompts(fake);
+  const kernel = new Kernel({ providers: [fake.descriptor] });
+  const res = await runTask(kernel, new Tools(work), [fake], { goal: 'read a.js', maxSteps: 8 });
+  assert.equal(res.ok, true);
+  const proposed = res.ledger.filter(e => e.type === 'action.proposed' && e.payload.tool === 'read_file');
+  assert.equal(proposed.length, 2); // bundled dupe never proposed/executed
+  assert.ok(res.ledger.some(e => e.type === 'action.deduped' && e.payload.source === 'queue'));
+  assert.ok(res.ledger.some(e => e.type === 'action.deduped' && e.payload.source === 'cache'));
+  assert.match(prompts.at(-1), /cached from step 0/);
+});
+
+test('efficiency: observation trimming + history compaction cut prompt size', () => {
+  const big = Array.from({ length: 500 }, (_, i) => `line ${i} ${'x'.repeat(40)}`).join('\n');
+  const trimmed = trimObservation('read_file', { content: big });
+  assert.ok(trimmed.length <= 3100, `trimmed ${trimmed.length}`);
+  assert.match(trimmed, /^1: line 0/); assert.match(trimmed, /lines omitted/);
+  assert.match(trimmed, /500: line 499/); // tail kept with line numbers
+  const hits = trimObservation('search', { hits: Array.from({ length: 80 }, (_, i) => ({ file: 'a.js', line: i, text: 'hit' })) });
+  assert.match(hits, /\+50 more hits/);
+  const history = Array.from({ length: 8 }, (_, i) => `step${i} ${'y'.repeat(2000)}\nsecond line`);
+  const compact = compactHistory(history);
+  assert.ok(compact.length < history.join('\n').length / 3, 'older history one line each');
+  assert.match(compact, /step7/); // latest kept full
+});
+
+test('efficiency: early done-check auto-runs tests after patch, no model call spent', async () => {
+  const work = syntheticWork();
+  const fake = new FakeProvider(GROQ_GPT_OSS_120B, [{ action: FIX }, { action: { tool: 'done' } }]);
+  const prompts = capturePrompts(fake);
+  const kernel = new Kernel({ providers: [fake.descriptor] });
+  const { ok, ledger } = await runTask(kernel, new Tools(work), [fake], { goal: 'Reject empty titles' });
+  assert.equal(ok, true);
+  assert.equal(fake.calls, 2); // patch + done; run_tests never asked of the model
+  assert.ok(ledger.some(e => e.type === 'task.auto_verified' && e.payload.testsOk === true));
+  assert.match(prompts[1], /Auto-check after patch: tests PASSED/);
+  assert.match(prompts[1], /Do not re-read or re-test/);
+});
+
+test('efficiency: budget guard warns at 70%, clean stop at cap, checkpoint preserved', async () => {
+  const work = delegateWork();
+  const fake = new FakeProvider(GROQ_GPT_OSS_120B, [
+    { action: { tool: 'read_file', args: { path: 'a.js' } }, usageTokens: 800 },
+    { action: { tool: 'search', args: { pattern: 'answer' } }, usageTokens: 800 },
+    { action: { tool: 'done' } },
+  ]);
+  const prompts = capturePrompts(fake);
+  const kernel = new Kernel({ providers: [fake.descriptor] });
+  const res = await runTask(kernel, new Tools(work), [fake],
+    { goal: 'budget test', budgetTokens: 1000, budgetCalls: 10, maxSteps: 8 });
+  assert.equal(res.ok, false); assert.equal(res.budgetExhausted, true);
+  assert.equal(fake.calls, 2); // third call never burned
+  assert.ok(res.ledger.some(e => e.type === 'task.budget_warning'));
+  assert.ok(res.ledger.some(e => e.type === 'task.budget_exhausted'));
+  assert.ok(res.ledger.some(e => e.type === 'checkpoint' && e.payload.name === 'budget-stop'));
+  assert.match(prompts[1], /BUDGET WARNING: 70%/);
+  assert.equal(narrate({ type: 'task.budget_warning', payload: {} }),
+    'Most of the budget used — wrapping up efficiently');
+  assert.equal(narrate({ type: 'task.loop_stopped', payload: {} }),
+    'Stopped a loop instead of burning more calls');
+});

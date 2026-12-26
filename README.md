@@ -153,3 +153,33 @@ Bookkeeping events (checkpoints, step records) narrate to `null` and are
 skipped; helper (delegate) lines are prefixed `Helper — …`.
 `rollbackTask(kernel, tools, taskId, onEvent)` narrates too. The CLI
 demo/live modes print the feed with a `›` prefix.
+
+## Efficiency: fewer failed runs, fewer burned calls
+
+Deterministic layer (`src/efficiency.js` + agent loop), measured with
+scripted fake providers (54 tests):
+
+- **Repo-map packet** (first prompt only, capped 4k chars): file tree,
+  test command, goal-keyword snippets, named-file contents. The model
+  starts oriented instead of spending 1–3 exploration calls and
+  hallucinating imports; later prompts don't re-send the file list.
+- **Loop detection**: identical action repeated → specific correction
+  + debug step; third repeat → clean loop stop with narration. Same
+  failed patch anchor twice → correction with the file's exact current
+  text; third attempt never executes. A looping run now dies in ~3
+  calls instead of burning the whole step budget.
+- **Dedupe**: identical read/search served from cache (invalidated on
+  patch); duplicate salvaged actions in a bundled reply dropped before
+  execution — zero steps, zero calls.
+- **Trimming + compaction**: observations head/tail-trimmed with line
+  numbers (≤3k chars), search capped at 30 hits, history older than
+  the last 2 steps compacted to one line each — prompt tokens stop
+  growing linearly (measured >3x smaller history at 8 steps).
+- **Early done-check**: tests run deterministically after every patch
+  (no model call asking for `run_tests`); green prompts done directly,
+  red feeds the exact failure as debug. Done reuses the cached result
+  when nothing changed since.
+- **Budget guard**: per-task caps (default 40k tokens / maxSteps+4
+  calls; delegate passes its own), narration + prompt warning at 70%,
+  clean stop at cap with checkpoint preserved; queued salvaged actions
+  drain free at cap.

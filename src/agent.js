@@ -3,6 +3,8 @@
 // checkpoint -> repeat -> tests are ground truth.
 import { KernelError } from './kernel.js';
 import { narrate } from './narrate.js';
+import { repoMap, trimObservation, compactHistory, actionKey } from './efficiency.js';
+export { repoMap, trimObservation, compactHistory } from './efficiency.js';
 export { narrate } from './narrate.js';
 
 const SYSTEM = `You are an autonomous coding agent. Reply with exactly one JSON action, no markdown, no prose:
@@ -102,7 +104,11 @@ export async function runTask(kernel, tools, adapters, opts) {
   finally { unsubscribe(); }
 }
 
-async function runTaskInner(kernel, tools, adapters, { goal, dataClass = 'public', maxSteps = 8, taskId = null, timeoutMs = 60_000, review = false, signal = null, depth = 0, write = true, budgetTokens = null, taskType = null, parentTaskId = null, onEvent = null }) {
+async function runTaskInner(kernel, tools, adapters, { goal, dataClass = 'public', maxSteps = 8, taskId = null, timeoutMs = 60_000, review = false, signal = null, depth = 0, write = true, budgetTokens = null, budgetCalls = null, taskType = null, parentTaskId = null, onEvent = null }) {
+  // Budget guard: soft caps per task (delegate passes its own token cap).
+  // Warning at 70%, clean stop at cap, checkpoint preserved. Queued
+  // salvaged actions drain free even at cap — they cost no calls.
+  budgetTokens ??= 40_000; budgetCalls ??= maxSteps + 4;
   if (taskId == null) { taskId = kernel.createTask(goal); kernel.checkpoint(taskId, 'start', { goal }); }
   else if (!kernel.ledger(taskId).some(e => e.type === 'checkpoint')) { if (!kernel.ledger(taskId).length) kernel.log.append(taskId, 'task.created', { goal, parentTaskId, depth }); kernel.checkpoint(taskId, 'start', { goal }); }
   else kernel.log.append(taskId, 'task.resumed', { checkpoint: kernel.lastCheckpoint(taskId)?.id ?? null });
@@ -113,6 +119,17 @@ async function runTaskInner(kernel, tools, adapters, { goal, dataClass = 'public
   // step plans, failures turn the next step into debug, routine
   // read/patch steps are execution-layer work (Nemotron's proven role).
   let failures = 0, pendingDebug = false, reviews = 0, usageTokens = 0;
+  let modelCalls = 0, warned70 = false, packet = null, changeCount = 0, lastTest = null;
+  const seenActions = new Map(); // actionKey -> count (loop detection)
+  const failedAnchors = new Map(); // path+find -> count
+  const obsCache = new Map(); // read/search actionKey -> {step, text} (dedupe)
+  const budgetStop = (i) => {
+    kernel.checkpoint(taskId, 'budget-stop', { modelCalls, usageTokens });
+    kernel.log.append(taskId, 'task.budget_exhausted', { budgetTokens, budgetCalls, usageTokens, modelCalls, step: i });
+    return { taskId, ok: false, budgetExhausted: true, usageTokens, modelCalls, filesRead,
+      summary: `Budget cap reached (${modelCalls} calls, ${usageTokens} tokens) — stopped cleanly at checkpoint. ${history.at(-1)?.split('\n')[0] ?? ''}`.trim(),
+      ledger: kernel.ledger(taskId) };
+  };
   const queue = []; // salvaged extra actions from a bundled reply, in order
   const filesRead = [];
   const system = SYSTEM + (depth >= 1 ? '\nYou are a subagent: delegate is unavailable to you.' : '') + (!write ? '\nYou are READ-ONLY: apply_patch will be denied. Explore and report via done summary.' : '');
@@ -162,12 +179,6 @@ async function runTaskInner(kernel, tools, adapters, { goal, dataClass = 'public
   try {
   for (let i = 0; i < maxSteps; i++) {
     if (signal?.aborted) throw new KernelError('task_stopped', 'Task stopped by user');
-    if (budgetTokens != null && usageTokens >= budgetTokens) {
-      kernel.log.append(taskId, 'task.budget_exhausted', { budgetTokens, usageTokens, step: i });
-      return { taskId, ok: false, budgetExhausted: true, usageTokens, filesRead,
-        summary: `Token budget exhausted (${usageTokens}/${budgetTokens}) before finishing. ${history.at(-1) ?? ''}`.trim(),
-        ledger: kernel.ledger(taskId) };
-    }
     let action, providerId, classification, stepContextTokens = 4000;
     if (queue.length) {
       // Salvaged from an earlier bundled reply: execute in order with no
@@ -175,14 +186,19 @@ async function runTaskInner(kernel, tools, adapters, { goal, dataClass = 'public
       ({ action, providerId } = queue.shift());
       classification = { taskType: 'execution' };
     } else {
+      if (usageTokens >= budgetTokens || modelCalls >= budgetCalls) return budgetStop(i);
       classification = pendingDebug ? { taskType: 'debug' }
         : i === 0 && !history.length ? { taskType: taskType ?? 'plan' } : { taskType: 'execution' };
-      const prompt = `Goal: ${goal}\nFiles: ${tools.listFiles().join(', ')}` +
-        (history.length ? `\n\nWhat happened so far:\n${history.join('\n')}` : '') +
+      // Repo-map packet on the first model prompt only; later prompts
+      // carry compacted history instead of re-sending the file list.
+      packet ??= repoMap(tools, goal);
+      const prompt = `Goal: ${goal}` +
+        (modelCalls === 0 ? `\n${packet}` : '') +
+        (history.length ? `\n\nWhat happened so far:\n${compactHistory(history)}` : '') +
         '\n\nNext action (one JSON object only):';
       const step = { ...classification, dataClass, needsTools: true, needsStructured: true,
         contextTokens: Math.ceil(prompt.length / 4) + 2000,
-        estimatedTokens: budgetTokens == null ? 2000 : Math.max(1, Math.min(2000, budgetTokens - usageTokens)),
+        estimatedTokens: Math.max(1, Math.min(2000, budgetTokens - usageTokens)),
         authorFamily, timeoutMs, signal };
       stepContextTokens = step.contextTokens;
       // Tolerant-first: salvage every action in the reply (prose/think
@@ -190,6 +206,7 @@ async function runTaskInner(kernel, tools, adapters, { goal, dataClass = 'public
       // re-ask to the same provider; only if that also yields nothing is
       // it malformed_output, and validate() walks the routing chain.
       const callWithRepair = async (p, opts) => {
+        modelCalls++;
         const first = await byId.get(p.id).call({ system, prompt }, opts);
         const salvaged = parseActions(first);
         if (salvaged.length) return { ...first, actions: salvaged };
@@ -198,6 +215,7 @@ async function runTaskInner(kernel, tools, adapters, { goal, dataClass = 'public
         const repairPrompt = `${prompt}\n\nYour last reply had no valid action. ` +
           'Reply with exactly one JSON action, no prose: {"tool":"...","args":{...}}\n' +
           `${schemaHint()}\nYour last reply (truncated): ${clip(String(first?.text ?? ''), 1000)}`;
+        modelCalls++;
         const second = await byId.get(p.id).call({ system, prompt: repairPrompt }, opts);
         const usage = (first?.usageTokens ?? 0) + (second?.usageTokens ?? 0);
         return { ...second, actions: parseActions(second),
@@ -206,9 +224,23 @@ async function runTaskInner(kernel, tools, adapters, { goal, dataClass = 'public
       const out = await kernel.modelStep(taskId, step, callWithRepair,
         (o) => o.actions?.length > 0);
       usageTokens += out.usageTokens ?? step.estimatedTokens;
+      if (!warned70 && (usageTokens >= budgetTokens * 0.7 || modelCalls >= budgetCalls * 0.7)) {
+        warned70 = true;
+        kernel.log.append(taskId, 'task.budget_warning', { budgetTokens, budgetCalls, usageTokens, modelCalls });
+        history.push('BUDGET WARNING: 70% of call/token budget used — finish efficiently, no exploration.');
+      }
       providerId = out.providerId;
       action = out.actions[0];
-      queue.push(...out.actions.slice(1).map(a => ({ action: a, providerId })));
+      // Dedupe queued salvaged actions: identical read/search already
+      // queued/cached/current is dropped, never executed twice.
+      const queuedKeys = new Set([actionKey(action), ...queue.map(q => actionKey(q.action))]);
+      let deduped = 0;
+      for (const a of out.actions.slice(1)) {
+        const k = actionKey(a);
+        if ((a.tool === 'read_file' || a.tool === 'search') && (queuedKeys.has(k) || obsCache.has(k))) { deduped++; continue; }
+        queuedKeys.add(k); queue.push({ action: a, providerId });
+      }
+      if (deduped) kernel.log.append(taskId, 'action.deduped', { count: deduped, source: 'queue' });
       if (out.actions.length > 1)
         kernel.log.append(taskId, 'action.salvaged', { provider: providerId,
           count: out.actions.length, queued: queue.length,
@@ -231,13 +263,51 @@ async function runTaskInner(kernel, tools, adapters, { goal, dataClass = 'public
       continue;
     }
 
+    // Loop detection + dedupe. Identical read/search: cached observation,
+    // no re-execution. Identical other action: correction once, clean
+    // stop on the third repeat. apply_patch is exempt here — failed
+    // anchors get their own counter below (allow 2 tries, stop the 3rd).
+    const key = actionKey(action);
+    const seen = seenActions.get(key) ?? 0;
+    seenActions.set(key, seen + 1);
+    if ((action.tool === 'read_file' || action.tool === 'search') && obsCache.has(key)) {
+      kernel.log.append(taskId, 'action.deduped', { tool: action.tool, source: 'cache', step: i });
+      history.push(`${action.tool} ${JSON.stringify(action.args)} -> (cached from step ${obsCache.get(key).step}, unchanged — you already have this, do the next step)\n${obsCache.get(key).text}`);
+      kernel.checkpoint(taskId, `after-step-${i}`, { tool: action.tool, deduped: true });
+      continue;
+    }
+    if (action.tool === 'apply_patch' && (failedAnchors.get(key) ?? 0) >= 2) {
+      kernel.log.append(taskId, 'task.loop_stopped', { tool: action.tool, path: action.args.path, repeats: seen + 1 });
+      kernel.checkpoint(taskId, 'loop-stop', { tool: action.tool });
+      return { taskId, ok: false, loopDetected: true, usageTokens, modelCalls, filesRead,
+        summary: `Loop stopped: same patch anchor failed twice in ${action.args.path} — not burning more calls. Re-read the file and use exact current text.`,
+        ledger: kernel.ledger(taskId) };
+    }
+    if (seen >= 1 && action.tool !== 'apply_patch' && action.tool !== 'done') {
+      if (seen >= 2) {
+        kernel.log.append(taskId, 'task.loop_stopped', { tool: action.tool, repeats: seen + 1 });
+        kernel.checkpoint(taskId, 'loop-stop', { tool: action.tool });
+        return { taskId, ok: false, loopDetected: true, usageTokens, modelCalls, filesRead,
+          summary: `Loop stopped: ${action.tool} repeated ${seen + 1} times with identical args — not burning more calls.`,
+          ledger: kernel.ledger(taskId) };
+      }
+      kernel.log.append(taskId, 'action.loop_detected', { tool: action.tool, repeats: seen + 1 });
+      failures++; pendingDebug = true;
+      history.push(`LOOP: you already did ${action.tool} ${JSON.stringify(action.args)} — repeating it changes nothing. Choose a different next step.`);
+      kernel.checkpoint(taskId, `after-step-${i}`, { tool: action.tool, loop: true });
+      continue;
+    }
+
     if (action.tool === 'done') {
       const summary = action.args?.summary ?? 'done';
       if (!write) { // read-only (sub)agent: nothing to verify, report is the product
         kernel.log.append(taskId, 'task.completed', { testsOk: null, summary, depth, parentTaskId });
         return { taskId, ok: true, summary, usageTokens, filesRead, ledger: kernel.ledger(taskId) };
       }
-      const tests = await kernel.runStep(taskId, `verify-${i}`, { tool: 'run_tests', at: i }, () => tools.runTests());
+      const tests = lastTest && lastTest.changeCount === changeCount
+        ? { result: lastTest.result, replayed: true }
+        : await kernel.runStep(taskId, `verify-${i}`, { tool: 'run_tests', at: i }, () => tools.runTests());
+      lastTest = { result: tests.result, changeCount };
       kernel.checkpoint(taskId, 'verified', { testsOk: tests.result.ok });
       if (!tests.result.ok) {
         // Failed verification escalates: next step reclassifies as debug,
@@ -256,7 +326,7 @@ async function runTaskInner(kernel, tools, adapters, { goal, dataClass = 'public
         const verdict = await kernel.modelStep(taskId,
           { taskType: 'review', dataClass, needsStructured: true,
             contextTokens: stepContextTokens, estimatedTokens: 1000, authorFamily, timeoutMs, signal },
-          (p, opts) => byId.get(p.id).call({ system: 'You are an adversarial reviewer. Reply with exactly one JSON object: {"approve":true} or {"approve":false,"reason":"..."}', prompt: `Goal: ${goal}\nHistory:\n${history.join('\n')}\nTests pass. Approve completion?` }, opts),
+          (p, opts) => { modelCalls++; return byId.get(p.id).call({ system: 'You are an adversarial reviewer. Reply with exactly one JSON object: {"approve":true} or {"approve":false,"reason":"..."}', prompt: `Goal: ${goal}\nHistory:\n${compactHistory(history)}\nTests pass. Approve completion?` }, opts); },
           (o) => parseVerdict(o) != null);
         const v = parseVerdict(verdict);
         kernel.log.append(taskId, 'task.reviewed', { provider: verdict.providerId, authorFamily, approve: v.approve, reason: v.reason ?? null });
@@ -287,13 +357,39 @@ async function runTaskInner(kernel, tools, adapters, { goal, dataClass = 'public
         if (ch && !already) kernel.log.append(taskId, 'file.changed', { path: ch.path, before: ch.before, created: ch.before === null });
       }
       pendingDebug = false;
-      history.push(`${action.tool} ${JSON.stringify(action.args)} -> ${replayed ? '(replayed from ledger, not re-executed) ' : ''}${clip(JSON.stringify(result))}`);
+      const obs = trimObservation(action.tool, result);
+      if (action.tool === 'read_file' || action.tool === 'search')
+        obsCache.set(key, { step: i, text: obs });
+      if (action.tool === 'run_tests') lastTest = { result, changeCount };
+      history.push(`${action.tool} ${JSON.stringify(action.args)} -> ${replayed ? '(replayed from ledger, not re-executed) ' : ''}${obs}`);
+      if (action.tool === 'apply_patch' && write && !replayed) {
+        changeCount++;
+        obsCache.clear(); // file changed: cached reads/searches are stale
+        // Early done-check: tests run deterministically right after a
+        // patch — no model call spent asking for run_tests. Green ->
+        // next prompt says say done; red -> exact failure, debug next.
+        const t = await kernel.runStep(taskId, `auto-verify-${i}`, { tool: 'run_tests', auto: true, at: i }, () => tools.runTests());
+        lastTest = { result: t.result, changeCount };
+        kernel.log.append(taskId, 'task.auto_verified', { testsOk: t.result.ok, step: i });
+        if (t.result.ok) history.push('Auto-check after patch: tests PASSED ✓ — if the goal is met, reply {"tool":"done","args":{"summary":"..."}} now. Do not re-read or re-test.');
+        else { pendingDebug = true; history.push(`Auto-check after patch: tests FAILED:\n${trimObservation('run_tests', t.result)}`); }
+      }
     } catch (err) {
       // Tool errors are observations, not task death: the model can correct.
       // Tool errors reclassify the next step as debug (stronger chain).
       kernel.log.append(taskId, 'action.failed', { tool: action.tool, code: err.code ?? 'error', message: err.message });
       failures++; pendingDebug = true;
       history.push(`${action.tool} ${JSON.stringify(action.args)} -> ERROR ${err.code ?? ''}: ${err.message}`);
+      if (err.code === 'patch_anchor') {
+        const n = (failedAnchors.get(key) ?? 0) + 1;
+        failedAnchors.set(key, n);
+        if (n >= 2) {
+          kernel.log.append(taskId, 'action.loop_detected', { tool: action.tool, code: 'patch_anchor', repeats: n });
+          let current = '';
+          try { current = trimObservation('read_file', { content: tools.readFile(action.args.path) }); } catch { /* gone */ }
+          history.push(`LOOP: that exact patch anchor failed ${n} times in ${action.args.path}. Do NOT retry it. Current exact file text:\n${current}\nCopy find verbatim from above (without line numbers) or choose a different edit.`);
+        }
+      }
     }
     kernel.checkpoint(taskId, `after-step-${i}`, { tool: action.tool });
   }
