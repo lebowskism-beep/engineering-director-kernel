@@ -4,6 +4,7 @@
 // model, and the NAME of the env var holding the key. Keys are read from
 // the environment at call time; never logged, never in the ledger.
 import { RateLimitError, TimeoutError, MalformedOutputError, KernelError } from './kernel.js';
+import { DEFAULT_REGISTRY_PATH, mergedDescriptors, recordRegistrySuccess } from './discovery.js';
 
 // Free-tier limits are Dec 2026 approximations, for quota mapping only.
 // The kernel enforces daily tokens + cooldown. RPM is tracked in a
@@ -159,16 +160,40 @@ export class GeminiFlashProvider extends OpenAICompatibleProvider {
   }
 }
 
+export const BUILTIN_DESCRIPTORS = [GEMINI_FLASH_LITE, GEMINI_FLASH, GROQ_GPT_OSS_120B, NVIDIA_NEMOTRON];
+
 /**
- * Live pool = whichever keys exist in env. No default model: membership
- * only; the routing table decides per task type. Presence is checked
- * against `env`; adapters still read the key from process.env at call
- * time, so in the CLI (env === process.env) they agree.
+ * Pool descriptors = built-ins merged with the models.json registry
+ * (discovered models). Registry entries whose key env var is absent
+ * are marked dormant: in the pool, never selected. Built-ins win id
+ * clashes; invalid registry entries are excluded by the hard gates.
  */
-export function livePool(env = process.env) {
+export function poolDescriptors(env = process.env, registryPath = DEFAULT_REGISTRY_PATH) {
+  return mergedDescriptors(BUILTIN_DESCRIPTORS, registryPath, env);
+}
+
+/**
+ * Live pool = whichever keys exist in env, built-ins plus discovered
+ * registry models. No default model: membership only; the routing
+ * table decides per task type. Presence is checked against `env`;
+ * adapters still read the key from process.env at call time, so in
+ * the CLI (env === process.env) they agree. A discovered model
+ * without its key stays dormant (no adapter); with its key it joins
+ * quarantined and its successful-call count persists to the registry.
+ */
+export function livePool(env = process.env, { registryPath = DEFAULT_REGISTRY_PATH, includeRegistry = true } = {}) {
   const adapters = [];
   if (env.GEMINI_API_KEY) adapters.push(new GeminiFlashLiteProvider(), new GeminiFlashProvider());
   if (env.GROQ_API_KEY) adapters.push(new GroqProvider());
   if (env.NVIDIA_API_KEY) adapters.push(new NemotronProvider());
+  if (includeRegistry) {
+    const builtinIds = new Set(adapters.map(a => a.descriptor.id));
+    for (const d of poolDescriptors(env, registryPath)) {
+      if (!d.discovered || d.dormant || builtinIds.has(d.id)) continue;
+      d.onSuccessfulCall = (n) => recordRegistrySuccess(d.id, n, registryPath);
+      adapters.push(new OpenAICompatibleProvider(
+        { descriptor: d, baseUrl: d.baseUrl, model: d.model, apiKeyEnv: d.envKey }));
+    }
+  }
   return adapters;
 }

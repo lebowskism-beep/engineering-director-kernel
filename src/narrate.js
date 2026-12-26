@@ -50,6 +50,8 @@ export function narrate(event) {
     case 'model.rate_switch':
       return `${friendlyModel(p.provider)} nearing its per-minute limit — switching models until it resets`;
     case 'model.no_eligible_provider': return 'No model available right now — paused safely, nothing lost';
+    case 'model.joined_pool': return `New model joined the pool: ${p.provider}`;
+    case 'model.promoted': return `${friendlyModel(p.provider)} earned its spot — out of quarantine after ${p.successfulCalls} good calls`;
     case 'model.repair_requested': return `${friendlyModel(p.provider)} answered in prose — asking it again for one clear action`;
     case 'action.salvaged': return `Got ${p.count} actions in one reply — working through them in order`;
     case 'action.proposed':

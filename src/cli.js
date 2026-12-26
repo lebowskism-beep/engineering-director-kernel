@@ -4,7 +4,7 @@
 // GEMINI_API_KEY / GROQ_API_KEY / NVIDIA_API_KEY exist in the environment;
 // no default model, kernel selection decides per step. Keys are never
 // printed or logged. $0 free tiers only.
-import { cpSync, mkdtempSync } from 'node:fs';
+import { cpSync, mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +12,7 @@ import { Kernel, EventLog } from './kernel.js';
 import { Tools } from './tools.js';
 import { FakeProvider, livePool, GROQ_GPT_OSS_120B, GEMINI_FLASH_LITE } from './providers.js';
 import { runTask } from './agent.js';
+import { integrateCandidate, DEFAULT_REGISTRY_PATH } from './discovery.js';
 
 const GOAL = 'Fix POST /tasks validation in src/tasks.js so empty and whitespace-only titles are rejected with status 400; existing tests must pass.';
 const here = dirname(fileURLToPath(import.meta.url));
@@ -63,7 +64,35 @@ if (mode === 'demo') {
     console.error(`State preserved. Ledger DB: ${join(work, 'ledger.db')}`);
     process.exit(1);
   }
+} else if (mode === 'discover') {
+  // node src/cli.js discover <candidates.json> [--registry <path>]
+  // Validates + integrates discovery candidates into models.json.
+  // Candidates come from official provider docs only; $0/terms/privacy
+  // hard gates in discovery.js; keys via secure entry into env — a
+  // model without its key joins dormant. Report per candidate.
+  const args = process.argv.slice(3);
+  const regIdx = args.indexOf('--registry');
+  const registryPath = regIdx !== -1 ? args[regIdx + 1] : DEFAULT_REGISTRY_PATH;
+  const file = args.find((a, i) => !a.startsWith('--') && i !== regIdx + 1);
+  if (!file) { console.error('Usage: node src/cli.js discover <candidates.json> [--registry <path>]'); process.exit(2); }
+  let data;
+  try { data = JSON.parse(readFileSync(file, 'utf8')); }
+  catch (err) { console.error(`Cannot read candidates: ${err.message}`); process.exit(2); }
+  const candidates = Array.isArray(data) ? data : data.candidates ?? [data];
+  let rejected = 0;
+  for (const c of candidates) {
+    const r = integrateCandidate(c, { registryPath });
+    if (r.status === 'integrated')
+      console.log(`› ${r.narration} — role ${r.entry.provenRole} (chains: ${r.chains.join(', ')}), `
+        + `quarantine: fallback-only for first 5 successful calls, `
+        + (r.dormant ? `dormant until ${r.entry.envKey} is set (secure entry)` : 'key present, live'));
+    else if (r.status === 'duplicate')
+      console.log(`= ${r.id} already in the pool — no-op`);
+    else { rejected++; console.log(`✗ ${c?.id ?? '(no id)'} rejected: ${r.errors.join('; ')}`); }
+  }
+  console.log(`Registry: ${registryPath}`);
+  process.exit(rejected ? 1 : 0);
 } else {
-  console.error(`Unknown mode "${mode}". Use: demo | live`);
+  console.error(`Unknown mode "${mode}". Use: demo | live | discover`);
   process.exit(2);
 }

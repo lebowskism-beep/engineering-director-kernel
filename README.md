@@ -43,7 +43,8 @@ limits and restarts. $0 by design. Evidence or it didn't happen.
 
 Pool membership is whichever keys exist; the routing table below decides
 per task type. A pool member absent from a chain is fallback-only, never
-excluded.
+excluded. Discovered models (below) merge into the same pool from
+`models.json`.
 
 ## Routing table (proven model per task type)
 
@@ -103,10 +104,12 @@ kernel daily budget is effective: RPD x ~2k tokens per typical step
 ## Run it
 
 ```sh
-npm test     # 47 tests: routing, gates, quota, fallback, escalation, restart-resume, adapter, e2e
+npm test     # 68 tests: routing, gates, quota, fallback, discovery, e2e
 npm run demo # Groq rate-limits -> Nemotron fallback -> planted defect fixed
 npm run live # real acceptance vs examples/synthetic; pool = whichever of
-             # GEMINI_API_KEY / GROQ_API_KEY / NVIDIA_API_KEY are in env
+             # GEMINI_API_KEY / GROQ_API_KEY / NVIDIA_API_KEY are in env,
+             # plus discovered registry models whose keys exist
+node src/cli.js discover candidates.json  # validate + integrate new models
 ```
 
 Node >= 22.5, zero dependencies.
@@ -118,6 +121,48 @@ model IDs (`gemini-3.5-flash-lite`, `gemini-3.8-flash`), which are
 config-overridable via `GEMINI_LITE_MODEL` / `GEMINI_MODEL`. The demo and
 tests use scripted fake providers and a stubbed fetch, so no network or
 secrets are needed.
+
+## Model discovery + auto-integration
+
+The pool grows itself, under guardrails. A scheduled discovery search
+(Frink's cron) regularly looks for new free models and **only proposes
+candidates from official provider docs** — it never integrates anything
+directly. Candidates are data, intake-shaped:
+
+```json
+{ "id": "acme/acme-coder-1", "provider": "acme",
+  "baseUrl": "https://api.acme.example/v1", "model": "acme-coder-1",
+  "envKey": "ACME_API_KEY", "free": true,
+  "dataClasses": ["public", "private"],
+  "limits": { "rpm": 20, "rpd": 200, "tpm": 50000, "tpd": null },
+  "context": 128000, "tools": true, "structured": true,
+  "provenRole": "execution",
+  "evidenceUrl": "https://docs.acme.example/free-tier" }
+```
+
+`node src/cli.js discover candidates.json` validates each candidate
+under hard gates (`src/discovery.js`) and integrates the survivors
+into `models.json` (the registry: data, not code; pool descriptors
+load from it merged with the built-ins, built-ins win id clashes).
+Duplicates are a no-op; rejections name every failed gate.
+
+Guardrails, non-negotiable:
+
+- **$0 + terms + privacy gates**: `free` must be literally true (paid
+  or unknown never joins), `baseUrl`/`evidenceUrl` must be https
+  (evidence = official provider docs), `dataClasses` must be an
+  explicit subset of public/private/sensitive and is enforced again
+  at selection time, and real free-tier `limits` must be stated.
+- **Keys via secure entry only**: `envKey` is the NAME of the env var;
+  secret material anywhere in a candidate is rejected. A model whose
+  key is absent stays **dormant** in the pool — listed, never called —
+  and goes live seamlessly when the key appears in env.
+- **Quarantine**: a new model is fallback-only for its first **5
+  successful calls** (tracked in quota state + persisted back to the
+  registry), then promoted to its proven-role chain position —
+  **appended** after the proven primaries, never displacing them
+  without evidence. Joining and promotion are ledger events with
+  plain narration: "New model joined the pool: …".
 
 ## Boundaries
 

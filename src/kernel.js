@@ -5,6 +5,7 @@
 // checkpoint without duplicating side effects. Evidence or it didn't happen.
 import { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
+import { ROLE_CHAINS, QUARANTINE_SUCCESSES } from './discovery.js';
 
 export const sha256 = (s) => createHash('sha256').update(String(s)).digest('hex');
 export const nowIso = () => new Date().toISOString();
@@ -52,6 +53,9 @@ export class EventLog {
         provider_id TEXT NOT NULL, ts_ms INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS provider_requests_window
         ON provider_requests(provider_id, ts_ms);
+      CREATE TABLE IF NOT EXISTS provider_successes(
+        provider_id TEXT PRIMARY KEY, successful_calls INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL);
     `);
   }
   append(taskId, type, payload = {}) {
@@ -140,6 +144,31 @@ export class EventLog {
       // When the oldest in-window request ages out (display only).
       windowFreesInMs: count ? Math.max(0, rows[0].ts_ms + windowMs - at) : 0 };
   }
+  /**
+   * Successful-call count per provider: the quarantine ledger for
+   * discovered models. Seeded from the registry descriptor so a fresh
+   * ledger DB does not reset a model's probation.
+   */
+  providerSuccesses(providerId, seed = 0) {
+    const r = this.db.prepare('SELECT successful_calls FROM provider_successes WHERE provider_id=?').get(providerId);
+    if (!r) {
+      this.db.prepare('INSERT INTO provider_successes(provider_id,successful_calls,updated_at) VALUES(?,?,?)')
+        .run(providerId, seed, nowIso());
+      return seed;
+    }
+    if (seed > r.successful_calls) {
+      this.db.prepare('UPDATE provider_successes SET successful_calls=?,updated_at=? WHERE provider_id=?')
+        .run(seed, nowIso(), providerId);
+      return seed;
+    }
+    return r.successful_calls;
+  }
+  recordProviderSuccess(providerId, seed = 0) {
+    const next = this.providerSuccesses(providerId, seed) + 1;
+    this.db.prepare('UPDATE provider_successes SET successful_calls=?,updated_at=? WHERE provider_id=?')
+      .run(next, nowIso(), providerId);
+    return next;
+  }
   close() { this.db.close(); }
 }
 
@@ -210,23 +239,48 @@ export function classifyStep(step = {}) {
     timeoutMs: step.timeoutMs,
   };
 }
-export function chainFor(step) {
+/** Quarantine state for a discovered model (fallback-only probation). */
+export function quarantineState(p, log) {
+  if (!p.discovered) return null;
+  const required = p.quarantineRequired ?? QUARANTINE_SUCCESSES;
+  const successfulCalls = log.providerSuccesses(p.id, p.successfulCalls ?? 0);
+  return { active: successfulCalls < required, successfulCalls, required,
+    remaining: Math.max(0, required - successfulCalls) };
+}
+
+/**
+ * Effective chain: the curated proven chain, with promoted discovered
+ * models appended by proven role (never displacing primaries).
+ * Quarantined discoveries are NOT in the chain — fallback-only until
+ * their first QUARANTINE_SUCCESSES successful calls.
+ */
+export function chainFor(step, providers = [], log = null) {
   const c = classifyStep(step);
-  return c.taskType === 'review' ? reviewChain(c.authorFamily) : ROUTING[c.taskType];
+  const base = c.taskType === 'review' ? reviewChain(c.authorFamily) : ROUTING[c.taskType];
+  const appended = providers.filter(p => p.discovered && !base.includes(p.id)
+    && (ROLE_CHAINS[p.provenRole] ?? []).includes(c.taskType)
+    && !(log && quarantineState(p, log).active)
+    && !(!log && (p.successfulCalls ?? 0) < (p.quarantineRequired ?? QUARANTINE_SUCCESSES)))
+    .map(p => p.id);
+  return [...base, ...appended];
 }
 
 export function selectProvider(providers, rawStep, log, now = Date.now()) {
   const step = classifyStep(rawStep);
-  const chain = chainFor(step);
+  const chain = chainFor(step, providers, log);
+  const quarantine = new Map(providers.map(p => [p.id, quarantineState(p, log)]));
   const position = (p) => {
     const i = chain.indexOf(p.id);
-    return i === -1 ? chain.length + providers.indexOf(p) : i; // unlisted = fallback-only
+    if (i !== -1) return i;
+    // Unlisted = fallback-only; quarantined discoveries go last of all.
+    return chain.length + providers.indexOf(p) + (quarantine.get(p.id)?.active ? providers.length : 0);
   };
   const reasons = [];
   const eligible = [];
   for (const p of providers) {
     const fail = [];
     if (!p.free) fail.push('not_free');
+    if (p.dormant) fail.push('dormant_no_key');
     if (!p.dataClasses.includes(step.dataClass)) fail.push('data_class');
     if (step.needsTools && !p.tools) fail.push('tools');
     if (step.needsStructured && !p.structured) fail.push('structured');
@@ -242,9 +296,10 @@ export function selectProvider(providers, rawStep, log, now = Date.now()) {
     // task proceeds — rpm never blocks work.
     const rate = log.providerRate(p.id, p.limits?.rpm ?? null, now);
     const rateSkip = rate.rpm != null && rate.count >= Math.ceil(rate.rpm * 0.8);
-    if (fail.length) { reasons.push({ provider: p.id, eligible: false, fail, chainPosition: position(p), rate }); continue; }
-    eligible.push({ provider: p, chainPosition: position(p), rate, rateSkip });
-    reasons.push({ provider: p.id, eligible: true, chainPosition: position(p), rate, rateSkip });
+    const qz = quarantine.get(p.id);
+    if (fail.length) { reasons.push({ provider: p.id, eligible: false, fail, chainPosition: position(p), rate, quarantine: qz }); continue; }
+    eligible.push({ provider: p, chainPosition: position(p), rate, rateSkip, quarantine: qz });
+    reasons.push({ provider: p.id, eligible: true, chainPosition: position(p), rate, rateSkip, quarantine: qz });
   }
   eligible.sort((a, b) => a.chainPosition - b.chainPosition);
   const fresh = eligible.filter(e => !e.rateSkip);
@@ -296,7 +351,9 @@ export class Kernel {
       return { provider: p.id, family: p.family ?? null,
         dailyReservedTokens: q.reserved, dailyTokenLimit: p.dailyTokenLimit ?? null,
         cooldownUntil: q.cooldown_until || null,
-        rate: this.log.providerRate(p.id, p.limits?.rpm ?? null, at) };
+        rate: this.log.providerRate(p.id, p.limits?.rpm ?? null, at),
+        successfulCalls: this.log.providerSuccesses(p.id, p.successfulCalls ?? 0),
+        quarantine: quarantineState(p, this.log), dormant: p.dormant ?? false };
     });
   }
   createTask(goal) {
@@ -389,6 +446,15 @@ export class Kernel {
         if (out?.usageTokens != null) this.log.reconcileQuota(p.id, out.usageTokens - step.estimatedTokens);
         this.log.append(taskId, 'model.responded', { provider: p.id, usageTokens: out?.usageTokens ?? null,
           rate: this.log.providerRate(p.id, p.limits?.rpm ?? null, this.now()) });
+        // Quarantine ledger: count the successful call; at the
+        // threshold a discovered model is promoted to its proven-role
+        // chain position (appended, primaries untouched).
+        const successes = this.log.recordProviderSuccess(p.id, p.successfulCalls ?? 0);
+        p.successfulCalls = successes;
+        try { p.onSuccessfulCall?.(successes); } catch { /* registry persistence is best-effort */ }
+        if (p.discovered && successes === (p.quarantineRequired ?? QUARANTINE_SUCCESSES))
+          this.log.append(taskId, 'model.promoted', { provider: p.id, provenRole: p.provenRole,
+            successfulCalls: successes, chains: ROLE_CHAINS[p.provenRole] ?? [] });
         return { ...out, providerId: p.id, classification: step };
       } catch (err) {
         if (!FALLBACK_CODES.has(err.code)) throw err;

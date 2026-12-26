@@ -5,10 +5,12 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { Kernel, EventLog, selectProvider } from '../src/kernel.js';
+import { Kernel, EventLog, selectProvider, chainFor } from '../src/kernel.js';
+import { validateCandidate, integrateCandidate, loadRegistry, registryDescriptors,
+  QUARANTINE_SUCCESSES } from '../src/discovery.js';
 import { Tools } from '../src/tools.js';
 import { FakeProvider, GroqProvider, NemotronProvider, GeminiFlashLiteProvider, GeminiFlashProvider,
-  livePool, GEMINI_FLASH_LITE, GEMINI_FLASH, GROQ_GPT_OSS_120B, NVIDIA_NEMOTRON } from '../src/providers.js';
+  livePool, poolDescriptors, GEMINI_FLASH_LITE, GEMINI_FLASH, GROQ_GPT_OSS_120B, NVIDIA_NEMOTRON } from '../src/providers.js';
 import { runTask, parseActions, validateAction } from '../src/agent.js';
 import { narrate } from '../src/narrate.js';
 
@@ -1069,4 +1071,139 @@ test('rate: repair re-ask counts as a second real request', async () => {
   assert.equal(ok, true);
   assert.equal(groq.calls, 3);
   assert.equal(kernel.quotaState()[0].rate.count, 3); // original + repair + done
+});
+
+// --- Model discovery: registry intake, hard gates, quarantine -------
+const candidate = (over = {}) => ({
+  id: 'acme/acme-coder-1', provider: 'acme', baseUrl: 'https://api.acme.example/v1',
+  model: 'acme-coder-1', envKey: 'ACME_API_KEY', free: true,
+  dataClasses: ['public', 'private'], limits: { rpm: 20, rpd: 200, tpm: 50_000, tpd: null },
+  context: 128_000, tools: true, structured: true, provenRole: 'execution',
+  evidenceUrl: 'https://docs.acme.example/free-tier', ...over,
+});
+const tempRegistry = () => join(mkdtempSync(join(tmpdir(), 'k-reg-')), 'models.json');
+
+test('discovery: hard gates reject paid, no-evidence, http, secret, bad privacy/limits', () => {
+  assert.equal(validateCandidate(candidate()).ok, true);
+  const bad = [
+    [{ free: false }, /free must be true/],
+    [{ free: undefined }, /free must be true/],
+    [{ evidenceUrl: undefined }, /evidenceUrl/],
+    [{ evidenceUrl: 'http://docs.acme.example/x' }, /evidenceUrl/],
+    [{ baseUrl: 'http://api.acme.example/v1' }, /baseUrl/],
+    [{ baseUrl: 'https://user:pass@api.acme.example/v1' }, /baseUrl/],
+    [{ apiKey: 'sk-1234567890abcdefghij' }, /secret|unknown field/],
+    [{ envKey: 'nvapi-1234567890abcdef' }, /envKey|secret/],
+    [{ dataClasses: ['public', 'everything'] }, /dataClasses/],
+    [{ dataClasses: [] }, /dataClasses/],
+    [{ limits: null }, /limits/],
+    [{ limits: { rpm: null, rpd: null, tpm: null, tpd: null } }, /at least one/],
+    [{ provenRole: 'best' }, /provenRole/],
+    [{ context: 0 }, /context/],
+  ];
+  for (const [over, re] of bad) {
+    const { ok, errors } = validateCandidate(candidate(over));
+    assert.equal(ok, false, JSON.stringify(over));
+    assert.ok(errors.some(e => re.test(e)), `${JSON.stringify(over)} -> ${errors}`);
+  }
+});
+
+test('discovery: integrate writes registry, narrates, dormant without key', () => {
+  const registryPath = tempRegistry();
+  const log = new EventLog(); const t = 'task-discovery';
+  const r = integrateCandidate(candidate(), { registryPath, env: {}, log, taskId: t });
+  assert.equal(r.status, 'integrated');
+  assert.equal(r.narration, 'New model joined the pool: acme/acme-coder-1');
+  assert.equal(r.dormant, true); // no ACME_API_KEY: in pool, never called
+  assert.deepEqual(r.chains, ['execution', 'routine']);
+  const ev = log.events(t).find(e => e.type === 'model.joined_pool');
+  assert.equal(ev.payload.provider, 'acme/acme-coder-1');
+  assert.equal(narrate(ev), 'New model joined the pool: acme/acme-coder-1');
+  // Dormant descriptor is gated out of selection, not silently used.
+  const { chosen, reasons } = selectProvider([r.descriptor],
+    { ...step, taskType: 'execution' }, new EventLog());
+  assert.equal(chosen, null);
+  assert.ok(reasons[0].fail.includes('dormant_no_key'));
+  // With the key present the same registry entry is live.
+  const [live] = registryDescriptors(registryPath, { ACME_API_KEY: 'x' });
+  assert.equal(live.dormant, false); assert.equal(live.discovered, true);
+  assert.equal(live.dailyTokenLimit, 400_000); // 200 RPD x ~2k effective
+});
+
+test('discovery: duplicate integrate is a no-op', () => {
+  const registryPath = tempRegistry();
+  assert.equal(integrateCandidate(candidate(), { registryPath, env: {} }).status, 'integrated');
+  const again = integrateCandidate(candidate(), { registryPath, env: {} });
+  assert.equal(again.status, 'duplicate'); assert.equal(again.integrated, false);
+  const renamed = integrateCandidate(candidate({ id: 'acme/other-id' }), { registryPath, env: {} });
+  assert.equal(renamed.status, 'duplicate'); // same provider+model
+  assert.equal(loadRegistry(registryPath).models.length, 1);
+});
+
+test('discovery: registry round-trip; merged pool keeps built-ins first', () => {
+  const registryPath = tempRegistry();
+  integrateCandidate(candidate(), { registryPath, env: {} });
+  const loaded = loadRegistry(registryPath);
+  assert.equal(loaded.version, 1); assert.equal(loaded.models[0].id, 'acme/acme-coder-1');
+  assert.equal(loaded.models[0].successfulCalls, 0);
+  const pool = poolDescriptors({}, registryPath);
+  assert.equal(pool[0].id, GEMINI_FLASH_LITE.id); // built-ins merged first
+  assert.ok(pool.some(d => d.id === 'acme/acme-coder-1' && d.dormant));
+  // livePool: dormant discovery gets no adapter; key present -> adapter.
+  assert.ok(!livePool({}, { registryPath }).some(a => a.descriptor.id === 'acme/acme-coder-1'));
+  const live = livePool({ ACME_API_KEY: 'x' }, { registryPath });
+  const acme = live.find(a => a.descriptor.id === 'acme/acme-coder-1');
+  assert.ok(acme); assert.equal(acme.model, 'acme-coder-1'); assert.equal(acme.apiKeyEnv, 'ACME_API_KEY');
+});
+
+test('discovery: quarantine fallback-only, promotion appends to role chain', async () => {
+  const registryPath = tempRegistry();
+  const { descriptor } = integrateCandidate(candidate(), { registryPath, env: { ACME_API_KEY: 'x' } });
+  const acme = new FakeProvider(descriptor,
+    Array.from({ length: QUARANTINE_SUCCESSES }, () => ({ text: 'ok' })));
+  const nemo = new FakeProvider(NVIDIA_NEMOTRON, [{ text: 'nemo' }]);
+  const k = new Kernel({ providers: [acme.descriptor, nemo.descriptor] });
+  const exec = { ...step, taskType: 'execution' };
+  // Quarantined: not in the execution chain, ranked after Nemotron.
+  assert.ok(!chainFor(exec, k.providers, k.log).includes(descriptor.id));
+  let sel = selectProvider(k.providers, exec, k.log);
+  assert.equal(sel.chosen.provider.id, NVIDIA_NEMOTRON.id);
+  assert.equal(sel.reasons.find(r => r.provider === descriptor.id).quarantine.active, true);
+  // Earn promotion: 5 successful calls as sole provider.
+  const solo = new Kernel({ log: k.log, providers: [acme.descriptor] });
+  const t = solo.createTask('probation');
+  for (let i = 0; i < QUARANTINE_SUCCESSES; i++)
+    await solo.modelStep(t, exec, () => acme.call());
+  assert.equal(acme.calls, QUARANTINE_SUCCESSES);
+  const promoted = solo.ledger(t).find(e => e.type === 'model.promoted');
+  assert.ok(promoted); assert.equal(promoted.payload.successfulCalls, QUARANTINE_SUCCESSES);
+  assert.match(narrate(promoted), /out of quarantine/);
+  const q = solo.quotaState()[0];
+  assert.equal(q.successfulCalls, QUARANTINE_SUCCESSES); assert.equal(q.quarantine.active, false);
+  // Promoted: appended to execution + routine chains, primaries intact.
+  const chain = chainFor(exec, k.providers, k.log);
+  assert.equal(chain[0], NVIDIA_NEMOTRON.id);
+  assert.equal(chain.at(-1), descriptor.id);
+  assert.equal(chainFor({ taskType: 'routine' }, k.providers, k.log).at(-1), descriptor.id);
+  sel = selectProvider(k.providers, exec, k.log);
+  assert.equal(sel.chosen.provider.id, NVIDIA_NEMOTRON.id); // never displaces primary
+  assert.equal(sel.reasons.find(r => r.provider === descriptor.id).chainPosition, chain.length - 1);
+});
+
+test('discovery: CLI discover validates, integrates, reports, rejects', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'k-discover-'));
+  const registryPath = join(dir, 'models.json');
+  const file = join(dir, 'candidates.json');
+  writeFileSync(file, JSON.stringify([candidate(), candidate({ id: 'acme/paid', model: 'paid', free: false })]));
+  const cli = join(here, '../src/cli.js');
+  const run = spawnSync(process.execPath, [cli, 'discover', file, '--registry', registryPath],
+    { encoding: 'utf8', env: { ...process.env, ACME_API_KEY: '' } });
+  assert.equal(run.status, 1); // one rejected
+  assert.match(run.stdout, /New model joined the pool: acme\/acme-coder-1/);
+  assert.match(run.stdout, /dormant until ACME_API_KEY/);
+  assert.match(run.stdout, /acme\/paid rejected: free must be true/);
+  assert.equal(loadRegistry(registryPath).models.length, 1);
+  const again = spawnSync(process.execPath, [cli, 'discover', file, '--registry', registryPath],
+    { encoding: 'utf8', env: { ...process.env, ACME_API_KEY: '' } });
+  assert.match(again.stdout, /already in the pool — no-op/);
 });
