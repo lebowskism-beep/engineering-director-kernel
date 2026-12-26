@@ -80,6 +80,8 @@ export class FakeProvider {
     if (next.hang) return new Promise(() => {}); // kernel timeout must fire
     if (next.quotaExhausted) throw new KernelError('quota_exhausted', `${this.descriptor.id} quota exhausted`, { providerId: this.descriptor.id });
     if (next.unavailable) throw new KernelError('provider_unavailable', `${this.descriptor.id} unavailable`, { providerId: this.descriptor.id });
+    if (next.paymentRequired) throw new KernelError('payment_required', `${this.descriptor.id} 402 PAYMENT_METHOD_REQUIRED`, { providerId: this.descriptor.id, status: 402 });
+    if (next.malformedThrow) throw new MalformedOutputError(this.descriptor.id, 'no message content', { usageTokens: next.usageTokens ?? null });
     if (next.malformed) return { text: 'not json {{{', usageTokens: next.usageTokens ?? 100 };
     return { text: next.text ?? '', action: next.action ?? null, usageTokens: next.usageTokens ?? 100 };
   }
@@ -116,6 +118,8 @@ export class OpenAICompatibleProvider {
       const retry = Number(res.headers.get('retry-after')) || 60;
       throw new RateLimitError(this.descriptor.id, retry * 1000);
     }
+    if (res.status === 402)
+      throw new KernelError('payment_required', `${this.descriptor.id} requires a payment method (HTTP 402 PAYMENT_METHOD_REQUIRED); $0 rule: not adding one`, { providerId: this.descriptor.id, status: 402 });
     if (res.status === 401 || res.status === 403)
       throw new KernelError('provider_auth', `${this.descriptor.id} rejected credentials (HTTP ${res.status}); check ${this.apiKeyEnv}`);
     if (res.status >= 500)
@@ -135,7 +139,7 @@ export class OpenAICompatibleProvider {
       if ((typeof reasoning === 'string' && reasoning.trim()) || choice?.finish_reason === 'length')
         return { text: '', reasoningOnly: true, finishReason: choice?.finish_reason ?? null,
           usageTokens: data.usage?.total_tokens ?? null };
-      if (typeof text !== 'string') throw new MalformedOutputError(this.descriptor.id, 'response had no message content');
+      if (typeof text !== 'string') throw new MalformedOutputError(this.descriptor.id, 'response had no message content', { usageTokens: data.usage?.total_tokens ?? null });
     }
     return { text, usageTokens: data.usage?.total_tokens ?? null };
   }

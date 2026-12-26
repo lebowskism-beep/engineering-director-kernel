@@ -41,6 +41,10 @@ const CANDIDATE_FIELDS = new Set(['id', 'provider', 'baseUrl', 'model', 'envKey'
   // FOSS preference data (optional): libre/open-weight models are
   // ordered first in quarantine + appended chain positions.
   'libre', 'openWeight', 'license',
+  // Availability: 'unavailable' parks a model whose free route broke
+  // (e.g. 402 PAYMENT_METHOD_REQUIRED with no $0 payment route) —
+  // listed in the pool, hard-gated at selection, never called.
+  'availability', 'unavailableReason',
   // Registry bookkeeping written by integrateCandidate, tolerated on load:
   'successfulCalls', 'integratedAt']);
 const LIMIT_FIELDS = ['rpm', 'rpd', 'tpm', 'tpd'];
@@ -121,6 +125,13 @@ export function validateCandidate(c) {
     if (c[k] != null && typeof c[k] !== 'boolean') errors.push(`${k} must be a boolean when present`);
   if (c.license != null && (typeof c.license !== 'string' || !c.license.trim() || c.license.length > 80))
     errors.push('license must be a short license name like "Apache-2.0" when present');
+  if (c.availability != null && !['available', 'unavailable'].includes(c.availability))
+    errors.push('availability must be "available" or "unavailable" when present');
+  if (c.availability === 'unavailable'
+      && (typeof c.unavailableReason !== 'string' || !c.unavailableReason.trim() || c.unavailableReason.length > 300))
+    errors.push('unavailableReason (short, evidence-bearing) is required when availability is "unavailable"');
+  if (c.unavailableReason != null && typeof c.unavailableReason !== 'string')
+    errors.push('unavailableReason must be a string when present');
   if (c.successfulCalls != null && (!Number.isInteger(c.successfulCalls) || c.successfulCalls < 0))
     errors.push('successfulCalls must be a non-negative integer');
   return { ok: errors.length === 0, errors };
@@ -136,6 +147,8 @@ export function normalizeCandidate(c, integratedAt = new Date().toISOString()) {
     context: c.context, tools: c.tools, structured: c.structured,
     provenRole: c.provenRole, evidenceUrl: c.evidenceUrl,
     libre: c.libre ?? false, openWeight: c.openWeight ?? false, license: c.license ?? null,
+    availability: c.availability ?? 'available',
+    unavailableReason: c.availability === 'unavailable' ? c.unavailableReason : null,
     successfulCalls: c.successfulCalls ?? 0,
     integratedAt: c.integratedAt ?? integratedAt,
   };
@@ -161,7 +174,11 @@ export function candidateToDescriptor(c, env = process.env) {
     provenRole: n.provenRole, evidenceUrl: n.evidenceUrl,
     libre: n.libre, openWeight: n.openWeight, license: n.license,
     successfulCalls: n.successfulCalls, quarantineRequired: QUARANTINE_SUCCESSES,
-    dormant: !env[n.envKey],
+    availability: n.availability, unavailable: n.availability === 'unavailable',
+    unavailableReason: n.unavailableReason,
+    dormant: n.availability === 'unavailable' || !env[n.envKey],
+    dormantReason: n.availability === 'unavailable' ? 'unavailable_no_payment_route'
+      : (!env[n.envKey] ? 'dormant_no_key' : null),
   };
 }
 

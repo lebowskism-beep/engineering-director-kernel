@@ -43,6 +43,21 @@ limits and restarts. $0 by design. Evidence or it didn't happen.
 | Groq GPT-OSS 120B | `GROQ_API_KEY` | ~10 RPM / 100 RPD / 8K TPM / 200K TPD | public, private, sensitive | reasoning/tool-calling; only sensitive-eligible member |
 | Ollama (local, libre) | none | own hardware, no quota | public, private, sensitive | free gratis+libre route; dormant until reachable at `localhost:11434` |
 | NVIDIA Nemotron 3.5 Lightning | `NVIDIA_API_KEY` | ~40 RPM reported (trial terms) | public, private | primary workhorse: execution + standard coding |
+| SambaNova (discovered: GPT-OSS 120B, Gemma 4 31B) | `SAMBANOVA_API_KEY` | **unavailable** — see below | public | parked: no $0 route |
+
+**SambaNova is unavailable-until-no-payment-route (402
+PAYMENT_METHOD_REQUIRED).** Live calls return HTTP 402: SambaNova
+requires a payment method on file even for its free tier. The $0 rule
+forbids adding one, so both discovered SambaNova models are marked
+`"availability": "unavailable"` in `models.json` with the reason
+recorded. Selection hard-gates them (`unavailable_no_payment_route`)
+even if a caller forces `dormant:false`, routing chains never append
+them, and the live pool builds no adapter for them — zero wasted
+calls. If a provider ever returns 402 mid-task anyway, the kernel
+falls back with reason `payment_required`, refunds the quota
+reservation, and parks that provider in cooldown. SambaNova rejoins
+only when a genuinely no-payment route exists and the registry
+availability flips back — never by adding a payment method.
 
 Pool membership is whichever keys exist; the routing table below decides
 per task type. A pool member absent from a chain is fallback-only, never
@@ -91,6 +106,14 @@ blocks a task: if the near-limit provider is the only eligible one
 (or all are), it still runs. `kernel.quotaState()` exposes per-provider
 daily reservation, cooldown, and current req/min for terminal display.
 A real 429 still triggers cooldown and fallback from the checkpoint.
+**Usage accounting**: every real model call writes a `model.usage`
+ledger event — success, malformed, reasoning-only, and repair
+re-asks included. Repair/reasoning-only sub-calls are kind-tagged
+components (`reasoning_only` / `malformed_no_action` / `repair`);
+each attempt closes with one `kind:"attempt_total"` event (sum those
+only). Quota reconciles to actual reported usage even when the reply
+was garbage; unknown usage is recorded as `null` and the reservation
+stands. Failed-attempt burn counts toward the agent's token budget.
 Gemini caps requests/day, not tokens/day, so its
 kernel daily budget is effective: RPD x ~2k tokens per typical step
 (Flash-Lite 1M, Flash 40K). Groq's budget is its real 200K TPD.
@@ -108,7 +131,7 @@ kernel daily budget is effective: RPD x ~2k tokens per typical step
 ## Run it
 
 ```sh
-npm test     # 71 tests: routing, gates, quota, fallback, discovery, e2e
+npm test     # 86 tests: routing, gates, quota, fallback, discovery, e2e
 npm run demo # Groq rate-limits -> Nemotron fallback -> planted defect fixed
 npm run live # real acceptance vs examples/synthetic; pool = whichever of
              # GEMINI_API_KEY / GROQ_API_KEY / NVIDIA_API_KEY are in env,
@@ -197,7 +220,13 @@ same proven-role table — no ranking — and the parent's `AbortSignal`
 propagates, so stop stops the subagent too. It returns
 `{childTaskId, ok, summary, usageTokens, filesRead, evidence:[ledger seqs]}`;
 the parent ledger records `task.delegated` + `task.delegation_result`, and a
-subagent failure is isolated as a result, not parent death. Write-granted
+subagent failure is isolated as a result, not parent death. A
+successful **write** delegation auto-verifies once (deterministic
+`run_tests`, no model call): green completes the parent task `done`
+immediately (`task.completed` with `viaDelegation`, queued
+`run_tests` discarded) instead of looping re-verification; red feeds
+back as a debug observation. Read-only delegation never auto-dones —
+the parent decides the next step. Write-granted
 subagent changes are mirrored into the parent ledger (`file.changed` with
 `viaDelegate`), so parent rollback deletes them too. Earns its quota for
 exploration, review, and isolated failure — not sequential coding steps.
@@ -217,7 +246,7 @@ demo/live modes print the feed with a `›` prefix.
 ## Efficiency: fewer failed runs, fewer burned calls
 
 Deterministic layer (`src/efficiency.js` + agent loop), measured with
-scripted fake providers (57 tests):
+scripted fake providers:
 
 - **Repo-map packet** (first prompt only, capped 4k chars): file tree,
   test command, goal-keyword snippets, named-file contents. The model

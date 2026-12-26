@@ -84,7 +84,9 @@
       "integratedAt": "2026-12-26T01:10:26.657Z",
       "libre": false,
       "openWeight": true,
-      "license": "Apache-2.0"
+      "license": "Apache-2.0",
+      "availability": "unavailable",
+      "unavailableReason": "402 PAYMENT_METHOD_REQUIRED: SambaNova requires a payment method on file; $0 rule forbids adding one. Unavailable until a no-payment route exists."
     },
     {
       "id": "sambanova/gemma-4-31b-it",
@@ -111,7 +113,9 @@
       "integratedAt": "2026-12-26T01:10:26.657Z",
       "libre": false,
       "openWeight": true,
-      "license": "Gemma Terms of Use"
+      "license": "Gemma Terms of Use",
+      "availability": "unavailable",
+      "unavailableReason": "402 PAYMENT_METHOD_REQUIRED: SambaNova requires a payment method on file; $0 rule forbids adding one. Unavailable until a no-payment route exists."
     }
   ]
 }

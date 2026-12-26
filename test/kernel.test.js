@@ -1424,3 +1424,162 @@ test('visualqa: contrast, overflow, targets, viewport gates', async () => {
   assert.equal(visualQaGate(good).ok, true, JSON.stringify(auditHtml(good).issues));
   assert.equal(SCREENSHOT_SPEC.viewports[0].width, 390);
 });
+
+// --- Blockers: delegation loop-stop, usage accounting, 402 gate -----
+test('delegate: write delegation ok + tests pass completes done, no run_tests loop', async () => {
+  const { fake, run } = delegateRun([
+    { action: { tool: 'delegate', args: { goal: 'bump answer', write: true } } },
+    { action: { tool: 'apply_patch', args: { path: 'a.js', find: '42', replace: '43' } } },
+    { action: { tool: 'done', args: { summary: 'bumped to 43' } } },
+    // Parent would loop run_tests forever if asked again — never reached.
+    { action: { tool: 'run_tests', args: {} } },
+    { action: { tool: 'run_tests', args: {} } },
+    { action: { tool: 'run_tests', args: {} } },
+  ]);
+  const res = await run();
+  assert.equal(res.ok, true);
+  assert.equal(fake.calls, 3); // delegate + child patch + child done; no parent re-ask
+  assert.ok(!res.ledger.some(e => e.type === 'action.proposed' && e.payload.tool === 'run_tests'));
+  const auto = res.ledger.find(e => e.type === 'task.auto_verified' && e.payload.via === 'delegation');
+  assert.ok(auto); assert.equal(auto.payload.testsOk, true);
+  const done = res.ledger.find(e => e.type === 'task.completed');
+  assert.equal(done.payload.testsOk, true);
+  assert.ok(done.payload.viaDelegation);
+  assert.equal(res.summary, 'bumped to 43');
+});
+
+test('delegate: read-only delegation ok does NOT auto-complete parent', async () => {
+  const { fake, run } = delegateRun([
+    { action: { tool: 'delegate', args: { goal: 'What is in a.js?' } } },
+    { action: { tool: 'read_file', args: { path: 'a.js' } } },
+    { action: { tool: 'done', args: { summary: 'answer = 42' } } },
+    { action: { tool: 'done', args: { summary: 'parent decided done' } } },
+  ]);
+  const res = await run();
+  assert.equal(res.ok, true);
+  assert.equal(fake.calls, 4); // parent still got its own step after exploration
+  assert.equal(res.summary, 'parent decided done');
+  assert.ok(!res.ledger.some(e => e.type === 'task.completed' && e.payload.viaDelegation));
+});
+
+test('quota: malformed + repair usage ledgered and reconciled, fallback counts burn', async () => {
+  const work = syntheticWork();
+  const groq = new FakeProvider(GROQ_GPT_OSS_120B,
+    [{ malformed: true, usageTokens: 111 }, { malformed: true, usageTokens: 222 }]);
+  const lite = new FakeProvider(GEMINI_FLASH_LITE,
+    [{ action: FIX, usageTokens: 50 }, { action: { tool: 'done' }, usageTokens: 60 }]);
+  const kernel = new Kernel({ providers: [groq.descriptor, lite.descriptor] });
+  const res = await runTask(kernel, new Tools(work), [groq, lite], { goal: 'Reject empty titles' });
+  assert.equal(res.ok, true);
+  const usage = res.ledger.filter(e => e.type === 'model.usage');
+  const subcalls = usage.filter(e => e.payload.subcall);
+  assert.deepEqual(subcalls.map(e => [e.payload.kind, e.payload.usageTokens]),
+    [['malformed_no_action', 111], ['repair', 222]]);
+  const groqTotal = usage.find(e => e.payload.kind === 'attempt_total'
+    && e.payload.provider === groq.descriptor.id);
+  assert.equal(groqTotal.payload.usageTokens, 333);
+  assert.equal(groqTotal.payload.outcome, 'malformed_output');
+  // Quota reconciled to actual burn, not the 2000-token reservation.
+  assert.equal(kernel.log.quotaRow(groq.descriptor.id).reserved, 333);
+  // Agent budget total includes the failed provider's burn.
+  assert.equal(res.usageTokens, 333 + 50 + 60);
+});
+
+test('quota: reasoning-only + repair usage ledgered as subcalls', async () => {
+  const work = syntheticWork();
+  const fake = new FakeProvider(GROQ_GPT_OSS_120B, [
+    { reasoningOnly: true, usageTokens: 321 },
+    { action: FIX, usageTokens: 123 },
+    { action: { tool: 'done' }, usageTokens: 10 },
+  ]);
+  const kernel = new Kernel({ providers: [fake.descriptor] });
+  const res = await runTask(kernel, new Tools(work), [fake], { goal: 'Reject empty titles' });
+  assert.equal(res.ok, true);
+  const usage = res.ledger.filter(e => e.type === 'model.usage');
+  assert.deepEqual(usage.filter(e => e.payload.subcall)
+    .map(e => [e.payload.kind, e.payload.usageTokens]),
+    [['reasoning_only', 321], ['repair', 123]]);
+  const totals = usage.filter(e => e.payload.kind === 'attempt_total');
+  assert.deepEqual(totals.map(e => e.payload.usageTokens), [444, 10]);
+  assert.equal(kernel.log.quotaRow(fake.descriptor.id).reserved, 454);
+});
+
+test('quota: thrown malformed carrying usage is ledgered + reconciled', async () => {
+  const groq = new FakeProvider(GROQ_GPT_OSS_120B, [{ malformedThrow: true, usageTokens: 77 }]);
+  const lite = new FakeProvider(GEMINI_FLASH_LITE, [{ text: 'ok', usageTokens: 5 }]);
+  const k = new Kernel({ providers: [groq.descriptor, lite.descriptor] });
+  const t = k.createTask('x'); k.checkpoint(t, 'start', {});
+  const out = await k.modelStep(t, step, (p) => byIdOf(groq, lite)[p.id].call());
+  assert.equal(out.providerId, lite.descriptor.id);
+  assert.equal(out.usageTokens, 82); // 77 burned malformed + 5 ok
+  const total = k.ledger(t).find(e => e.type === 'model.usage'
+    && e.payload.provider === groq.descriptor.id);
+  assert.equal(total.payload.usageTokens, 77);
+  assert.equal(total.payload.outcome, 'malformed_output');
+  assert.equal(k.log.quotaRow(groq.descriptor.id).reserved, 77);
+});
+
+test('402: payment_required falls back, refunds reservation, parks provider', async () => {
+  const groq = new FakeProvider(GROQ_GPT_OSS_120B, [{ paymentRequired: true }]);
+  const lite = new FakeProvider(GEMINI_FLASH_LITE, [{ text: 'ok' }]);
+  const k = new Kernel({ providers: [groq.descriptor, lite.descriptor] });
+  const t = k.createTask('x'); k.checkpoint(t, 'start', {});
+  const out = await k.modelStep(t, step, (p) => byIdOf(groq, lite)[p.id].call());
+  assert.equal(out.providerId, lite.descriptor.id);
+  assert.ok(k.ledger(t).some(e => e.type === 'model.fallback'
+    && e.payload.reason === 'payment_required' && e.payload.from === groq.descriptor.id));
+  assert.equal(k.log.quotaRow(groq.descriptor.id).reserved, 0); // refunded: nothing billed
+  assert.ok(k.log.quotaRow(groq.descriptor.id).cooldown_until > Date.now() + 60 * 60_000);
+  assert.match(narrate(k.ledger(t).find(e => e.type === 'model.fallback')),
+    /wants a payment method/);
+});
+
+test('402: adapter maps HTTP 402 to payment_required; empty content keeps usage', async () => {
+  process.env.GROQ_API_KEY = 'test-key-not-a-secret';
+  try {
+    const fetch402 = async () => ({ ok: false, status: 402, headers: new Headers(),
+      json: async () => ({}) });
+    await assert.rejects(new GroqProvider({ fetchFn: fetch402 })
+      .call({ system: 's', prompt: 'p' }),
+      (e) => e.code === 'payment_required' && e.status === 402);
+    const fetchEmpty = async () => ({ ok: true, status: 200, headers: new Headers(),
+      json: async () => ({ choices: [{ message: { content: null }, finish_reason: 'stop' }],
+        usage: { total_tokens: 512 } }) });
+    await assert.rejects(new GroqProvider({ fetchFn: fetchEmpty })
+      .call({ system: 's', prompt: 'p' }),
+      (e) => e.code === 'malformed_output' && e.usageTokens === 512);
+  } finally { delete process.env.GROQ_API_KEY; }
+});
+
+test('sambanova: registry marks unavailable; selection skips fast even with key', () => {
+  const descriptors = registryDescriptors(
+    join(here, '../models.json'), { SAMBANOVA_API_KEY: 'present', GROQ_API_KEY: 'present' });
+  const samba = descriptors.filter(d => d.provider === 'sambanova');
+  assert.equal(samba.length, 2);
+  for (const d of samba) {
+    assert.equal(d.unavailable, true);
+    assert.equal(d.dormant, true);
+    assert.match(d.unavailableReason, /402 PAYMENT_METHOD_REQUIRED/);
+  }
+  // Even if a caller forces dormant:false, the hard gate skips them.
+  const forced = samba.map(d => ({ ...d, dormant: false }));
+  const log = new EventLog();
+  const { chosen, ranked, reasons } = selectProvider(
+    [...forced, GROQ_GPT_OSS_120B], { ...step, taskType: 'reasoning' }, log);
+  assert.equal(chosen.provider.id, GROQ_GPT_OSS_120B.id);
+  assert.ok(ranked.every(r => r.provider.provider !== 'sambanova'));
+  for (const d of samba)
+    assert.ok(reasons.find(r => r.provider === d.id).fail
+      .includes('unavailable_no_payment_route'));
+  assert.ok(!chainFor({ taskType: 'reasoning' }, [...forced, GROQ_GPT_OSS_120B], log)
+    .some(id => id.startsWith('sambanova/')));
+  // Live pool builds no SambaNova adapter, key or not.
+  const adapters = livePool({ SAMBANOVA_API_KEY: 'present' },
+    { registryPath: join(here, '../models.json') });
+  assert.ok(adapters.every(a => a.descriptor.provider !== 'sambanova'));
+  // Registry validation: unavailable needs a reason; bogus value rejected.
+  assert.equal(validateCandidate(candidate({ availability: 'unavailable' })).ok, false);
+  assert.equal(validateCandidate(candidate({ availability: 'maybe' })).ok, false);
+  assert.equal(validateCandidate(candidate({ availability: 'unavailable',
+    unavailableReason: '402 PAYMENT_METHOD_REQUIRED; no $0 route' })).ok, true);
+});

@@ -20,6 +20,7 @@ const FALLBACK_LINES = {
   malformed_output: (m) => `${m}'s reply didn't make sense — asking another model`,
   quota_exhausted: (m) => `${m} is out of free quota today — switching models`,
   provider_unavailable: (m) => `${m} isn't answering — switching to the next model`,
+  payment_required: (m) => `${m} wants a payment method — not adding one, switching models`,
 };
 
 const FAILURE_LINES = {

@@ -26,14 +26,19 @@ export class TimeoutError extends KernelError {
   }
 }
 export class MalformedOutputError extends KernelError {
-  constructor(providerId, detail = 'unparseable model output') {
-    super('malformed_output', `Provider ${providerId}: ${detail}`);
+  // usageTokens rides along when the provider reported it: a malformed
+  // reply still burned quota and must be ledgered/reconciled (below).
+  constructor(providerId, detail = 'unparseable model output', extra = {}) {
+    super('malformed_output', `Provider ${providerId}: ${detail}`, extra);
     this.providerId = providerId;
   }
 }
 // Errors where another eligible provider may succeed. Anything else
 // (auth, config, tool misuse) stops cleanly at the checkpoint.
-export const FALLBACK_CODES = new Set(['rate_limited', 'timeout', 'malformed_output', 'quota_exhausted', 'provider_unavailable']);
+// payment_required (HTTP 402, e.g. SambaNova PAYMENT_METHOD_REQUIRED):
+// fall back, refund, long cooldown — $0 rule means we never add a
+// payment method to clear it; registry availability gates it earlier.
+export const FALLBACK_CODES = new Set(['rate_limited', 'timeout', 'malformed_output', 'quota_exhausted', 'provider_unavailable', 'payment_required']);
 
 /** Append-only event log + derived state, in SQLite. The ledger is the truth. */
 export class EventLog {
@@ -263,7 +268,7 @@ export function quarantineState(p, log) {
 export function chainFor(step, providers = [], log = null) {
   const c = classifyStep(step);
   const base = c.taskType === 'review' ? reviewChain(c.authorFamily) : ROUTING[c.taskType];
-  const appended = providers.filter(p => p.discovered && !base.includes(p.id)
+  const appended = providers.filter(p => p.discovered && !p.unavailable && !base.includes(p.id)
     && (ROLE_CHAINS[p.provenRole] ?? []).includes(c.taskType)
     && !(log && quarantineState(p, log).active)
     && !(!log && (p.successfulCalls ?? 0) < (p.quarantineRequired ?? QUARANTINE_SUCCESSES)))
@@ -292,6 +297,10 @@ export function selectProvider(providers, rawStep, log, now = Date.now()) {
   for (const p of providers) {
     const fail = [];
     if (!p.free) fail.push('not_free');
+    // Unavailable (e.g. 402 payment-method-required, no $0 route):
+    // hard gate even if dormant was forced false by a caller — routing
+    // skips it fast, zero wasted calls.
+    if (p.unavailable) fail.push('unavailable_no_payment_route');
     if (p.dormant) fail.push('dormant_no_key');
     if (!p.dataClasses.includes(step.dataClass)) fail.push('data_class');
     if (step.needsTools && !p.tools) fail.push('tools');
@@ -365,7 +374,9 @@ export class Kernel {
         cooldownUntil: q.cooldown_until || null,
         rate: this.log.providerRate(p.id, p.limits?.rpm ?? null, at),
         successfulCalls: this.log.providerSuccesses(p.id, p.successfulCalls ?? 0),
-        quarantine: quarantineState(p, this.log), dormant: p.dormant ?? false };
+        quarantine: quarantineState(p, this.log), dormant: p.dormant ?? false,
+        unavailable: p.unavailable ?? false,
+        unavailableReason: p.unavailableReason ?? null };
     });
   }
   createTask(goal) {
@@ -419,6 +430,7 @@ export class Kernel {
     const userSignal = rawStep?.signal ?? null;
     if (userSignal?.aborted) throw new KernelError('task_stopped', 'Task stopped by user; state preserved at checkpoint');
     const tried = new Set(); let lastErr = null;
+    let priorUsageTokens = 0; // actual usage burned by failed attempts
     let step = classifyStep(rawStep);
     for (let attempt = 0; attempt <= this.maxFallbacks; attempt++) {
       const pool = this.providers.filter(p => !tried.has(p.id));
@@ -431,6 +443,27 @@ export class Kernel {
         throw new KernelError('no_eligible_provider', 'No eligible free provider; state preserved at checkpoint', { reasons });
       }
       const p = chosen.provider; tried.add(p.id);
+      // Quota accounting: every real call gets a model.usage ledger
+      // event — success, malformed, reasoning-only, repair sub-calls,
+      // thrown errors carrying usage. Sub-calls report via noteUsage
+      // (kind-tagged components); each attempt closes with one
+      // kind:'attempt_total' event. Sum attempt_total events only.
+      const subUsage = [];
+      const noteUsage = (u = {}) => {
+        const tokens = typeof u.usageTokens === 'number' ? u.usageTokens : null;
+        subUsage.push({ kind: u.kind ?? 'subcall', usageTokens: tokens });
+        this.log.append(taskId, 'model.usage', { provider: p.id,
+          kind: u.kind ?? 'subcall', usageTokens: tokens, subcall: true,
+          estimatedTokens: step.estimatedTokens, attempt });
+      };
+      const attemptUsage = (reported) => {
+        if (subUsage.length) {
+          const known = subUsage.filter(u => u.usageTokens != null);
+          return known.length ? known.reduce((a, u) => a + u.usageTokens, 0) : null;
+        }
+        return typeof reported === 'number' ? reported : null;
+      };
+      let callAttempted = false;
       for (const from of rateSwitchedFrom)
         this.log.append(taskId, 'model.rate_switch', { ...from, to: p.id,
           threshold: 80, windowMs: 60_000, blocking: false });
@@ -447,16 +480,23 @@ export class Kernel {
         const timeoutMs = step.timeoutMs ?? 60_000;
         const timeoutSignal = AbortSignal.timeout(timeoutMs);
         const signal = userSignal ? AbortSignal.any([timeoutSignal, userSignal]) : timeoutSignal;
+        callAttempted = true;
         const pending = Promise.resolve().then(() => call(p, { signal,
-          noteRequest: () => this.noteProviderRequest(taskId, p) }));
+          noteRequest: () => this.noteProviderRequest(taskId, p), noteUsage }));
         pending.catch(() => {}); // a timed-out/stopped call may still settle later
         const out = await Promise.race([pending, new Promise((_, reject) =>
           signal.addEventListener('abort', () => reject(userSignal?.aborted
             ? new KernelError('task_stopped', 'Task stopped by user; state preserved at checkpoint')
             : new TimeoutError(p.id, timeoutMs)), { once: true }))]);
-        if (validate && !validate(out)) throw new MalformedOutputError(p.id, 'output failed validation');
-        if (out?.usageTokens != null) this.log.reconcileQuota(p.id, out.usageTokens - step.estimatedTokens);
-        this.log.append(taskId, 'model.responded', { provider: p.id, usageTokens: out?.usageTokens ?? null,
+        if (validate && !validate(out))
+          throw new MalformedOutputError(p.id, 'output failed validation',
+            { usageTokens: attemptUsage(out?.usageTokens) });
+        const actualUsage = attemptUsage(out?.usageTokens);
+        if (actualUsage != null) this.log.reconcileQuota(p.id, actualUsage - step.estimatedTokens);
+        this.log.append(taskId, 'model.usage', { provider: p.id, kind: 'attempt_total',
+          usageTokens: actualUsage, outcome: 'ok', subcalls: subUsage,
+          estimatedTokens: step.estimatedTokens, attempt });
+        this.log.append(taskId, 'model.responded', { provider: p.id, usageTokens: actualUsage,
           rate: this.log.providerRate(p.id, p.limits?.rpm ?? null, this.now()) });
         // Quarantine ledger: count the successful call; at the
         // threshold a discovered model is promoted to its proven-role
@@ -467,8 +507,23 @@ export class Kernel {
         if (p.discovered && successes === (p.quarantineRequired ?? QUARANTINE_SUCCESSES))
           this.log.append(taskId, 'model.promoted', { provider: p.id, provenRole: p.provenRole,
             successfulCalls: successes, chains: ROLE_CHAINS[p.provenRole] ?? [] });
-        return { ...out, providerId: p.id, classification: step };
+        // usageTokens returned = this attempt + failed attempts before
+        // it, so the agent budget counts malformed/repair burn too.
+        return { ...out, providerId: p.id, classification: step,
+          providerUsageTokens: actualUsage, priorUsageTokens,
+          usageTokens: (actualUsage ?? 0) + priorUsageTokens || out?.usageTokens || null };
       } catch (err) {
+        // Ledger + reconcile usage even when the call failed: malformed
+        // and reasoning-only replies burned real tokens. Unknown usage
+        // is recorded as null (reservation stands, see below).
+        const actualUsage = callAttempted ? attemptUsage(err.usageTokens) : null;
+        if (callAttempted)
+          this.log.append(taskId, 'model.usage', { provider: p.id, kind: 'attempt_total',
+            usageTokens: actualUsage, outcome: err.code ?? 'error', subcalls: subUsage,
+            estimatedTokens: step.estimatedTokens, attempt });
+        if (reserved && actualUsage != null)
+          this.log.reconcileQuota(p.id, actualUsage - step.estimatedTokens);
+        priorUsageTokens += actualUsage ?? 0;
         if (!FALLBACK_CODES.has(err.code)) throw err;
         lastErr = err;
         // Malformed output escalates: the retry walks up the chain to
@@ -479,10 +534,13 @@ export class Kernel {
             taskType: step.taskType, checkpoint: this.lastCheckpoint(taskId)?.id ?? null, attempt });
         // Refund only when no work could have been billed. Timeout and
         // malformed output may have burned tokens: reservation stands.
-        if (reserved && (err.code === 'rate_limited' || err.code === 'quota_exhausted' || err.code === 'provider_unavailable'))
+        if (reserved && actualUsage == null && ['rate_limited', 'quota_exhausted', 'provider_unavailable', 'payment_required'].includes(err.code))
           this.log.reconcileQuota(p.id, -step.estimatedTokens);
         if (err.code === 'rate_limited') this.log.setCooldown(p.id, err.retryAfterMs ?? 60_000);
         if (err.code === 'quota_exhausted') this.log.exhaustQuota(p.id, p.dailyTokenLimit);
+        // 402: no payment route under $0 — park it for a day in this
+        // ledger; persistent exclusion lives in registry availability.
+        if (err.code === 'payment_required') this.log.setCooldown(p.id, err.retryAfterMs ?? 24 * 60 * 60_000);
         // Health gate: don't immediately reselect a provider that just
         // timed out, garbled, or went down on the very next step.
         if (['timeout', 'malformed_output', 'provider_unavailable'].includes(err.code))

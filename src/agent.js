@@ -179,7 +179,7 @@ async function runTaskInner(kernel, tools, adapters, { goal, dataClass = 'public
       for (const e of kernel.ledger(childTaskId))
         if (e.type === 'file.changed' && !kernel.ledger(taskId).some(x => x.type === 'file.changed' && x.payload.path === e.payload.path))
           kernel.log.append(taskId, 'file.changed', { ...e.payload, viaDelegate: childTaskId });
-      const result = { childTaskId, ok: r.ok, stopped: r.stopped ?? false,
+      const result = { childTaskId, ok: r.ok, write: grant.write, stopped: r.stopped ?? false,
         budgetExhausted: r.budgetExhausted ?? false, summary: r.summary ?? null,
         usageTokens: r.usageTokens ?? 0, filesRead: r.filesRead ?? [],
         evidence: kernel.ledger(childTaskId).map(e => e.seq) };
@@ -238,6 +238,10 @@ async function runTaskInner(kernel, tools, adapters, { goal, dataClass = 'public
         // so content has room after whatever thinking still happens.
         const reasoningOnly = first?.reasoningOnly === true ||
           (!String(first?.text ?? '').trim() && Boolean(first?.reasoning));
+        // First call burned tokens even though it produced no action
+        // (reasoning-only / malformed): ledger it as a usage subcall.
+        opts?.noteUsage?.({ kind: reasoningOnly ? 'reasoning_only' : 'malformed_no_action',
+          usageTokens: first?.usageTokens ?? null });
         kernel.log.append(taskId, 'model.repair_requested', { provider: p.id,
           reason: reasoningOnly ? 'reasoning_only' : 'no_action',
           original: clip(String(first?.text ?? ''), 500) });
@@ -249,8 +253,16 @@ async function runTaskInner(kernel, tools, adapters, { goal, dataClass = 'public
           `${schemaHint()}\nYour last reply (truncated): ${clip(String(first?.text ?? ''), 1000)}`;
         modelCalls++;
         opts?.noteRequest?.(); // repair is a second real request: count it for rate awareness
-        const second = await byId.get(p.id).call(
-          { system, prompt: repairPrompt, maxTokens: reasoningOnly ? 8192 : 4096 }, opts);
+        let second;
+        try {
+          second = await byId.get(p.id).call(
+            { system, prompt: repairPrompt, maxTokens: reasoningOnly ? 8192 : 4096 }, opts);
+        } catch (err) {
+          // Repair call failed too: its usage (if reported) still counts.
+          opts?.noteUsage?.({ kind: 'repair', usageTokens: err.usageTokens ?? null });
+          throw err;
+        }
+        opts?.noteUsage?.({ kind: 'repair', usageTokens: second?.usageTokens ?? null });
         const usage = (first?.usageTokens ?? 0) + (second?.usageTokens ?? 0);
         return { ...second, actions: parseActions(second),
           usageTokens: usage || second?.usageTokens };
@@ -468,6 +480,29 @@ async function runTaskInner(kernel, tools, adapters, { goal, dataClass = 'public
         kernel.log.append(taskId, 'task.auto_verified', { testsOk: t.result.ok, step: i });
         if (t.result.ok) history.push('Auto-check after patch: tests PASSED ✓ — if the goal is met, reply {"tool":"done","args":{"summary":"..."}} now. Do not re-read or re-test.');
         else { pendingDebug = true; history.push(`Auto-check after patch: tests FAILED:\n${trimObservation('run_tests', t.result)}`); }
+      }
+      // Loop-stop: a successful WRITE delegation is the work done, not
+      // a prompt to re-verify forever. Verify deterministically once;
+      // green -> task completes done right here (queued run_tests
+      // actions are discarded, no extra model call). Red -> debug
+      // observation as usual. Read-only delegation is exploration:
+      // the parent still decides the next step, never auto-done.
+      if (action.tool === 'delegate' && result?.ok && result.write && write && !replayed) {
+        const t = await kernel.runStep(taskId, `auto-verify-delegate-${i}`,
+          { tool: 'run_tests', auto: true, via: 'delegation', at: i }, () => tools.runTests());
+        lastTest = { result: t.result, changeCount };
+        kernel.log.append(taskId, 'task.auto_verified',
+          { testsOk: t.result.ok, step: i, via: 'delegation', childTaskId: result.childTaskId });
+        if (t.result.ok) {
+          const summary = result.summary ?? 'Delegated work complete; tests pass.';
+          kernel.checkpoint(taskId, 'verified', { testsOk: true, via: 'delegation' });
+          kernel.log.append(taskId, 'task.completed', { testsOk: true, summary,
+            depth, parentTaskId, viaDelegation: result.childTaskId });
+          return { taskId, ok: true, summary, usageTokens, modelCalls, filesRead,
+            ledger: kernel.ledger(taskId) };
+        }
+        pendingDebug = true;
+        history.push(`Delegation reported ok but auto-check tests FAILED:\n${trimObservation('run_tests', t.result)}`);
       }
     } catch (err) {
       // Tool errors are observations, not task death: the model can correct.
