@@ -251,6 +251,8 @@ export class Kernel {
    * `validate(out)` returning false marks the output malformed.
    */
   async modelStep(taskId, rawStep, call, validate = null) {
+    const userSignal = rawStep?.signal ?? null;
+    if (userSignal?.aborted) throw new KernelError('task_stopped', 'Task stopped by user; state preserved at checkpoint');
     const tried = new Set(); let lastErr = null;
     let step = classifyStep(rawStep);
     for (let attempt = 0; attempt <= this.maxFallbacks; attempt++) {
@@ -270,11 +272,14 @@ export class Kernel {
       try {
         this.log.reserveQuota(p.id, step.estimatedTokens, p.dailyTokenLimit); reserved = true;
         const timeoutMs = step.timeoutMs ?? 60_000;
-        const signal = AbortSignal.timeout(timeoutMs);
+        const timeoutSignal = AbortSignal.timeout(timeoutMs);
+        const signal = userSignal ? AbortSignal.any([timeoutSignal, userSignal]) : timeoutSignal;
         const pending = Promise.resolve().then(() => call(p, { signal }));
-        pending.catch(() => {}); // a timed-out call may still settle later
+        pending.catch(() => {}); // a timed-out/stopped call may still settle later
         const out = await Promise.race([pending, new Promise((_, reject) =>
-          signal.addEventListener('abort', () => reject(new TimeoutError(p.id, timeoutMs)), { once: true }))]);
+          signal.addEventListener('abort', () => reject(userSignal?.aborted
+            ? new KernelError('task_stopped', 'Task stopped by user; state preserved at checkpoint')
+            : new TimeoutError(p.id, timeoutMs)), { once: true }))]);
         if (validate && !validate(out)) throw new MalformedOutputError(p.id, 'output failed validation');
         if (out?.usageTokens != null) this.log.reconcileQuota(p.id, out.usageTokens - step.estimatedTokens);
         this.log.append(taskId, 'model.responded', { provider: p.id, usageTokens: out?.usageTokens ?? null });

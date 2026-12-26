@@ -34,7 +34,7 @@ export function parseAction(out) {
   return null;
 }
 
-export async function runTask(kernel, tools, adapters, { goal, dataClass = 'public', maxSteps = 8, taskId = null, timeoutMs = 60_000, review = false }) {
+export async function runTask(kernel, tools, adapters, { goal, dataClass = 'public', maxSteps = 8, taskId = null, timeoutMs = 60_000, review = false, signal = null }) {
   if (taskId == null) { taskId = kernel.createTask(goal); kernel.checkpoint(taskId, 'start', { goal }); }
   else if (!kernel.ledger(taskId).length) { kernel.log.append(taskId, 'task.created', { goal }); kernel.checkpoint(taskId, 'start', { goal }); }
   else kernel.log.append(taskId, 'task.resumed', { checkpoint: kernel.lastCheckpoint(taskId)?.id ?? null });
@@ -46,7 +46,9 @@ export async function runTask(kernel, tools, adapters, { goal, dataClass = 'publ
   // read/patch steps are execution-layer work (Nemotron's proven role).
   let failures = 0, pendingDebug = false, reviews = 0;
 
+  try {
   for (let i = 0; i < maxSteps; i++) {
+    if (signal?.aborted) throw new KernelError('task_stopped', 'Task stopped by user');
     const classification = i === 0 && !history.length
       ? { taskType: 'plan' }
       : pendingDebug ? { taskType: 'debug' } : { taskType: 'execution' };
@@ -55,7 +57,7 @@ export async function runTask(kernel, tools, adapters, { goal, dataClass = 'publ
       '\n\nNext action (one JSON object only):';
     const step = { ...classification, dataClass, needsTools: true, needsStructured: true,
       contextTokens: Math.ceil(prompt.length / 4) + 2000, estimatedTokens: 2000,
-      authorFamily, timeoutMs };
+      authorFamily, timeoutMs, signal };
     // Malformed model output is a provider failure: validate() makes the
     // kernel walk up the routing chain from the checkpoint.
     const out = await kernel.modelStep(taskId, step,
@@ -86,7 +88,7 @@ export async function runTask(kernel, tools, adapters, { goal, dataClass = 'publ
         reviews++;
         const verdict = await kernel.modelStep(taskId,
           { taskType: 'review', dataClass, needsStructured: true,
-            contextTokens: step.contextTokens, estimatedTokens: 1000, authorFamily, timeoutMs },
+            contextTokens: step.contextTokens, estimatedTokens: 1000, authorFamily, timeoutMs, signal },
           (p, opts) => byId.get(p.id).call({ system: 'You are an adversarial reviewer. Reply with exactly one JSON object: {"approve":true} or {"approve":false,"reason":"..."}', prompt: `Goal: ${goal}\nHistory:\n${history.join('\n')}\nTests pass. Approve completion?` }, opts),
           (o) => parseVerdict(o) != null);
         const v = parseVerdict(verdict);
@@ -109,6 +111,14 @@ export async function runTask(kernel, tools, adapters, { goal, dataClass = 'publ
     if (!exec) throw new KernelError('tool_not_allowed', `Tool not allowlisted: ${action.tool}`);
     try {
       const { result, replayed } = await kernel.runStep(taskId, `step-${i}-${action.tool}`, action, exec);
+      if (action.tool === 'apply_patch' && !replayed) {
+        // Record before-content in the ledger (first touch wins) so
+        // rollbackTask can undo exactly this task's changes, even after
+        // a process restart. before=null means the task created the file.
+        const ch = tools.changesList().find(c => c.path === action.args.path);
+        const already = kernel.ledger(taskId).some(e => e.type === 'file.changed' && e.payload.path === action.args.path);
+        if (ch && !already) kernel.log.append(taskId, 'file.changed', { path: ch.path, before: ch.before, created: ch.before === null });
+      }
       pendingDebug = false;
       history.push(`${action.tool} ${JSON.stringify(action.args)} -> ${replayed ? '(replayed from ledger, not re-executed) ' : ''}${clip(JSON.stringify(result))}`);
     } catch (err) {
@@ -122,6 +132,31 @@ export async function runTask(kernel, tools, adapters, { goal, dataClass = 'publ
   }
   kernel.log.append(taskId, 'task.step_budget_exhausted', { maxSteps });
   return { taskId, ok: false, ledger: kernel.ledger(taskId) };
+  } catch (err) {
+    if (err.code !== 'task_stopped') throw err;
+    // Clean stop at the last checkpoint; changes stay until rollbackTask.
+    const cp = kernel.checkpoint(taskId, 'stopped', {});
+    kernel.log.append(taskId, 'task.stopped', { checkpoint: cp });
+    return { taskId, ok: false, stopped: true, ledger: kernel.ledger(taskId) };
+  }
+}
+
+/** Delete exactly the changes a task made: restore modified files to
+ *  their ledger-recorded before-content, remove files it created.
+ *  Idempotent — a second rollback changes nothing. */
+export function rollbackTask(kernel, tools, taskId) {
+  const events = kernel.ledger(taskId);
+  const lastRollback = events.map(e => e.type).lastIndexOf('task.rolled_back');
+  const changes = [];
+  events.forEach((e, i) => {
+    if (e.type === 'file.changed' && i > lastRollback && !changes.some(c => c.path === e.payload.path))
+      changes.push({ path: e.payload.path, before: e.payload.before });
+  });
+  if (!changes.length)
+    return { taskId, restored: [], removed: [], alreadyRolledBack: lastRollback >= 0 };
+  const { restored, removed } = tools.rollback(changes);
+  kernel.log.append(taskId, 'task.rolled_back', { restored, removed });
+  return { taskId, restored, removed, alreadyRolledBack: false };
 }
 export function parseVerdict(out) {
   if (typeof out?.action?.approve === 'boolean') return out.action;

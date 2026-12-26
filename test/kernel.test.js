@@ -454,3 +454,63 @@ test('agent review pass: different-family reviewer approves completion', async (
   const exec = ledger.find(e => e.type === 'model.selected' && e.payload.taskType === 'execution');
   assert.equal(exec.payload.provider, NVIDIA_NEMOTRON.id);
 });
+
+// --- Stop + rollback ---------------------------------------------------
+import { existsSync } from 'node:fs';
+import { rollbackTask } from '../src/agent.js';
+
+test('stop: AbortSignal stops mid-run cleanly at checkpoint, ledger task.stopped', async () => {
+  const work = syntheticWork();
+  const ac = new AbortController();
+  // Provider that aborts the task while "thinking", then would fix.
+  const slow = { descriptor: GROQ_GPT_OSS_120B, call: async () => {
+    ac.abort(); await new Promise(r => setTimeout(r, 50));
+    return { action: FIX };
+  } };
+  const kernel = new Kernel({ providers: [slow.descriptor] });
+  const res = await runTask(kernel, new Tools(work), [slow],
+    { goal: 'Reject empty titles', signal: ac.signal });
+  assert.equal(res.ok, false); assert.equal(res.stopped, true);
+  assert.ok(res.ledger.some(e => e.type === 'task.stopped'));
+  assert.ok(res.ledger.some(e => e.type === 'checkpoint' && e.payload.name === 'stopped'));
+  assert.ok(!res.ledger.some(e => e.type === 'task.completed'));
+  // Nothing was patched: stop landed before the action executed.
+  assert.ok(!readFileSync(join(work, 'src/tasks.js'), 'utf8').includes("trim() === ''"));
+});
+
+test('rollback: restores modified file, removes created file, ledger task.rolled_back', async () => {
+  const work = syntheticWork();
+  const create = { tool: 'apply_patch', args: { path: 'src/extra.js', find: '', replace: 'export const x = 1;\n' } };
+  const fake = new FakeProvider(GROQ_GPT_OSS_120B,
+    [{ action: FIX }, { action: create }, { action: { tool: 'done' } }]);
+  const kernel = new Kernel({ providers: [fake.descriptor] });
+  const tools = new Tools(work);
+  const before = readFileSync(join(work, 'src/tasks.js'), 'utf8');
+  const { taskId, ok } = await runTask(kernel, tools, [fake], { goal: 'Reject empty titles' });
+  assert.equal(ok, true);
+  assert.ok(existsSync(join(work, 'src/extra.js')));
+  assert.notEqual(readFileSync(join(work, 'src/tasks.js'), 'utf8'), before);
+  const rb = rollbackTask(kernel, tools, taskId);
+  assert.deepEqual(rb.restored, ['src/tasks.js']);
+  assert.deepEqual(rb.removed, ['src/extra.js']);
+  assert.equal(readFileSync(join(work, 'src/tasks.js'), 'utf8'), before);
+  assert.equal(existsSync(join(work, 'src/extra.js')), false);
+  const ev = kernel.ledger(taskId).find(e => e.type === 'task.rolled_back');
+  assert.deepEqual(ev.payload, { restored: ['src/tasks.js'], removed: ['src/extra.js'] });
+});
+
+test('rollback: idempotent — second rollback changes nothing', async () => {
+  const work = syntheticWork();
+  const fake = new FakeProvider(GROQ_GPT_OSS_120B,
+    [{ action: FIX }, { action: { tool: 'done' } }]);
+  const kernel = new Kernel({ providers: [fake.descriptor] });
+  const tools = new Tools(work);
+  const { taskId } = await runTask(kernel, tools, [fake], { goal: 'Reject empty titles' });
+  rollbackTask(kernel, tools, taskId);
+  const content = readFileSync(join(work, 'src/tasks.js'), 'utf8');
+  const rb2 = rollbackTask(kernel, tools, taskId);
+  assert.equal(rb2.alreadyRolledBack, true);
+  assert.deepEqual(rb2.restored, []); assert.deepEqual(rb2.removed, []);
+  assert.equal(readFileSync(join(work, 'src/tasks.js'), 'utf8'), content);
+  assert.equal(kernel.ledger(taskId).filter(e => e.type === 'task.rolled_back').length, 1);
+});

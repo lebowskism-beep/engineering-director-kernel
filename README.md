@@ -107,3 +107,14 @@ secrets are needed.
 $0 spending, no paid fallback, branch-only writes and draft PRs in real
 repos, secrets never reach the model or the ledger, human approval for
 destructive/external actions and for any merge or production deploy.
+
+## Stop + rollback
+
+`runTask(..., { signal })` takes an `AbortSignal`: aborting stops the task
+cleanly at the last checkpoint (`task.stopped` in the ledger, result
+`{ ok:false, stopped:true }`). Every `apply_patch` records the file's
+before-content in the ledger (`file.changed`, `before:null` = task created
+it; `find:""` creates a new file). `rollbackTask(kernel, tools, taskId)`
+deletes exactly that task's changes — modified files restored, created
+files removed — and logs `task.rolled_back` with the file lists. Rollback
+is idempotent and works from the ledger after a restart.
