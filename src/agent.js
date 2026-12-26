@@ -227,6 +227,7 @@ async function runTaskInner(kernel, tools, adapters, { goal, dataClass = 'public
           'Reply with exactly one JSON action, no prose: {"tool":"...","args":{...}}\n' +
           `${schemaHint()}\nYour last reply (truncated): ${clip(String(first?.text ?? ''), 1000)}`;
         modelCalls++;
+        opts?.noteRequest?.(); // repair is a second real request: count it for rate awareness
         const second = await byId.get(p.id).call(
           { system, prompt: repairPrompt, maxTokens: reasoningOnly ? 8192 : 4096 }, opts);
         const usage = (first?.usageTokens ?? 0) + (second?.usageTokens ?? 0);

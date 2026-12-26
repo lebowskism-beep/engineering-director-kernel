@@ -6,8 +6,12 @@
 import { RateLimitError, TimeoutError, MalformedOutputError, KernelError } from './kernel.js';
 
 // Free-tier limits are Dec 2026 approximations, for quota mapping only.
-// The kernel tracks daily tokens + cooldown; RPM/TPM are not tracked
-// proactively (a 429 triggers cooldown + fallback). Where a provider caps
+// The kernel enforces daily tokens + cooldown. RPM is tracked in a
+// sliding 60s window for awareness (warn at 50% of the reported
+// limit, soft-switch to the next chain model at 80% until the window
+// resets, queryable via kernel.quotaState()) — it never blocks a
+// task (sole provider still runs); a real 429 still triggers cooldown
+// + fallback. Where a provider caps
 // requests/day but not tokens/day, dailyTokenLimit is the *effective*
 // budget: RPD x ~2k tokens per typical step, so the daily quota gate
 // respects the request cap approximately.
@@ -38,7 +42,10 @@ export const NVIDIA_NEMOTRON = {
   contextTokens: 131_072, dailyTokenLimit: null,
   // Proven execution-layer model for long-running agents (NVIDIA blog,
   // Aug 2026): routing puts Lightning first for execution steps.
-  limits: { rpm: null, rpd: null, tpm: null, tpd: null }, // not confirmed
+  // Reported free-tier rate ~40 req/min (not a published guarantee).
+  // Kernel warns at 20/min (50%) and switches models at 32/min (80%)
+  // until the window resets; never a hard cap on the task.
+  limits: { rpm: 40, rpd: null, tpm: null, tpd: null },
 };
 
 /** Scripted provider for deterministic tests and the demo. */

@@ -48,6 +48,10 @@ export class EventLog {
       CREATE TABLE IF NOT EXISTS quota(
         provider_id TEXT PRIMARY KEY, day TEXT NOT NULL, reserved INTEGER NOT NULL DEFAULT 0,
         cooldown_until INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS provider_requests(
+        provider_id TEXT NOT NULL, ts_ms INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS provider_requests_window
+        ON provider_requests(provider_id, ts_ms);
     `);
   }
   append(taskId, type, payload = {}) {
@@ -108,6 +112,34 @@ export class EventLog {
       this.db.prepare('UPDATE quota SET reserved=MAX(reserved,?) WHERE provider_id=?').run(dailyLimit, providerId);
     else this.setCooldown(providerId, 60 * 60_000);
   }
+  /**
+   * Per-minute rate awareness (Andrew: stay aware, don't cap; switch
+   * models as a limit approaches, until the window resets).
+   * Sliding 60s window of actual request timestamps per provider.
+   * This layer only counts; selection decides the soft switch. It
+   * never blocks a task: a sole provider is always still used. The
+   * existing daily quota, cooldown, and 429 fallback are unchanged.
+   */
+  recordProviderRequest(providerId, at = Date.now()) {
+    this.db.prepare('INSERT INTO provider_requests(provider_id,ts_ms) VALUES(?,?)').run(providerId, at);
+    return this.providerRate(providerId, null, at).count;
+  }
+  providerRate(providerId, rpm = null, at = Date.now()) {
+    const windowMs = 60_000;
+    this.db.prepare('DELETE FROM provider_requests WHERE provider_id=? AND ts_ms<=?')
+      .run(providerId, at - windowMs);
+    const rows = this.db.prepare(
+      'SELECT ts_ms FROM provider_requests WHERE provider_id=? AND ts_ms>? AND ts_ms<=? ORDER BY ts_ms')
+      .all(providerId, at - windowMs, at);
+    const count = rows.length;
+    const percent = rpm ? Math.round((count / rpm) * 100) : null;
+    const level = !rpm ? 'unknown'
+      : count >= rpm ? 'over' : percent >= 90 ? '90' : percent >= 80 ? '80'
+      : percent >= 50 ? '50' : 'ok';
+    return { provider: providerId, count, rpm: rpm ?? null, windowMs, percent, level,
+      // When the oldest in-window request ages out (display only).
+      windowFreesInMs: count ? Math.max(0, rows[0].ts_ms + windowMs - at) : 0 };
+  }
   close() { this.db.close(); }
 }
 
@@ -115,8 +147,10 @@ export class EventLog {
  * Provider descriptor:
  * { id, family, free:true, dataClasses:['public','private','sensitive'],
  *   tools:bool, structured:bool, contextTokens, dailyTokenLimit,
- *   limits?:{rpm,rpd,tpm,tpd} (documentary; only dailyTokenLimit +
- *   cooldown are enforced) }
+ *   limits?:{rpm,rpd,tpm,tpd} (rpm: sliding-window awareness — warn
+ *   at 50%, soft-switch to the next chain model at 80% until the
+ *   window drops; never blocks a task, sole provider still runs.
+ *   dailyTokenLimit + cooldown are the enforced quota) }
  *
  * Model choice is NOT a ranking system. It is a curated routing table:
  * each task type maps to the model already proven for that work in
@@ -181,7 +215,7 @@ export function chainFor(step) {
   return c.taskType === 'review' ? reviewChain(c.authorFamily) : ROUTING[c.taskType];
 }
 
-export function selectProvider(providers, rawStep, log) {
+export function selectProvider(providers, rawStep, log, now = Date.now()) {
   const step = classifyStep(rawStep);
   const chain = chainFor(step);
   const position = (p) => {
@@ -200,17 +234,70 @@ export function selectProvider(providers, rawStep, log) {
     const q = log.quotaRow(p.id);
     if (Date.now() < q.cooldown_until) fail.push('cooldown');
     if (p.dailyTokenLimit != null && q.reserved + step.estimatedTokens > p.dailyTokenLimit) fail.push('quota');
-    if (fail.length) { reasons.push({ provider: p.id, eligible: false, fail, chainPosition: position(p) }); continue; }
-    eligible.push({ provider: p, chainPosition: position(p) });
-    reasons.push({ provider: p.id, eligible: true, chainPosition: position(p) });
+    // Rate awareness: at >=80% of the reported per-minute limit the
+    // provider is soft-skipped in favour of the next chain model
+    // until its sliding window drops back below the threshold. It is
+    // NOT a fail condition: if every eligible provider is nearing its
+    // limit (or it is the only one), the chain order decides and the
+    // task proceeds — rpm never blocks work.
+    const rate = log.providerRate(p.id, p.limits?.rpm ?? null, now);
+    const rateSkip = rate.rpm != null && rate.count >= Math.ceil(rate.rpm * 0.8);
+    if (fail.length) { reasons.push({ provider: p.id, eligible: false, fail, chainPosition: position(p), rate }); continue; }
+    eligible.push({ provider: p, chainPosition: position(p), rate, rateSkip });
+    reasons.push({ provider: p.id, eligible: true, chainPosition: position(p), rate, rateSkip });
   }
   eligible.sort((a, b) => a.chainPosition - b.chainPosition);
-  return { chosen: eligible[0] ?? null, ranked: eligible, reasons, classification: step, chain };
+  const fresh = eligible.filter(e => !e.rateSkip);
+  const ranked = fresh.length ? [...fresh, ...eligible.filter(e => e.rateSkip)] : eligible;
+  const chosen = ranked[0] ?? null;
+  // Providers passed over purely for rate, ahead of the chosen one:
+  // the modelStep ledgers/narrates the switch from these.
+  const rateSwitchedFrom = chosen && fresh.length
+    ? eligible.filter(e => e.rateSkip && e.chainPosition < chosen.chainPosition)
+        .map(e => ({ provider: e.provider.id, count: e.rate.count, rpm: e.rate.rpm,
+          percent: e.rate.percent, windowFreesInMs: e.rate.windowFreesInMs }))
+    : [];
+  return { chosen, ranked, reasons, classification: step, chain, rateSwitchedFrom };
 }
 
 export class Kernel {
-  constructor({ log = new EventLog(), providers = [], maxFallbacks = 3 } = {}) {
-    this.log = log; this.providers = providers; this.maxFallbacks = maxFallbacks;
+  constructor({ log = new EventLog(), providers = [], maxFallbacks = 3, now = () => Date.now() } = {}) {
+    this.log = log; this.providers = providers; this.maxFallbacks = maxFallbacks; this.now = now;
+  }
+  /**
+   * Record one actual provider request in the sliding window and warn
+   * (ledger + narration) when it crosses 50/80/90/100% of the reported
+   * per-minute limit (50% heads-up; 80%+ also, for sole-provider
+   * runs selection couldn't switch away from). Always returns.
+   * Extra requests inside one modelStep (repair re-ask) report through
+   * the noteRequest callback modelStep hands to call().
+   */
+  noteProviderRequest(taskId, provider, at = this.now()) {
+    const p = typeof provider === 'string'
+      ? this.providers.find(x => x.id === provider) ?? { id: provider } : provider;
+    const before = this.log.providerRate(p.id, p.limits?.rpm ?? null, at).count;
+    this.log.recordProviderRequest(p.id, at);
+    const rate = this.log.providerRate(p.id, p.limits?.rpm ?? null, at);
+    if (rate.rpm) {
+      const crossed = [50, 80, 90, 100]
+        .filter(pct => before < Math.ceil(rate.rpm * pct / 100) && rate.count >= Math.ceil(rate.rpm * pct / 100));
+      if (rate.count > rate.rpm && !crossed.includes(100)) crossed.push(100); // past reported limit: keep warning
+      if (crossed.length)
+        this.log.append(taskId, 'model.rate_warning', { provider: p.id, count: rate.count,
+          rpm: rate.rpm, percent: rate.percent, threshold: Math.max(...crossed),
+          windowMs: rate.windowMs, blocking: false });
+    }
+    return rate;
+  }
+  /** Queryable quota + rate state per provider, for terminal display. */
+  quotaState(at = this.now()) {
+    return this.providers.map(p => {
+      const q = this.log.quotaRow(p.id);
+      return { provider: p.id, family: p.family ?? null,
+        dailyReservedTokens: q.reserved, dailyTokenLimit: p.dailyTokenLimit ?? null,
+        cooldownUntil: q.cooldown_until || null,
+        rate: this.log.providerRate(p.id, p.limits?.rpm ?? null, at) };
+    });
   }
   createTask(goal) {
     const taskId = randomUUID();
@@ -266,7 +353,8 @@ export class Kernel {
     let step = classifyStep(rawStep);
     for (let attempt = 0; attempt <= this.maxFallbacks; attempt++) {
       const pool = this.providers.filter(p => !tried.has(p.id));
-      const { chosen, reasons, classification, chain } = selectProvider(pool, step, this.log);
+      const { chosen, reasons, classification, chain, rateSwitchedFrom } =
+        selectProvider(pool, step, this.log, this.now());
       if (!chosen) {
         this.log.append(taskId, 'model.no_eligible_provider', { step: step.taskType, classification, reasons, tried: [...tried] });
         if (lastErr) throw new KernelError('fallback_exhausted',
@@ -274,16 +362,24 @@ export class Kernel {
         throw new KernelError('no_eligible_provider', 'No eligible free provider; state preserved at checkpoint', { reasons });
       }
       const p = chosen.provider; tried.add(p.id);
+      for (const from of rateSwitchedFrom)
+        this.log.append(taskId, 'model.rate_switch', { ...from, to: p.id,
+          threshold: 80, windowMs: 60_000, blocking: false });
       this.log.append(taskId, 'model.selected', { provider: p.id, taskType: step.taskType,
         chainPosition: chosen.chainPosition, chain, classification, attempt,
         gateReasons: reasons.filter(r => !r.eligible) });
       let reserved = false;
       try {
         this.log.reserveQuota(p.id, step.estimatedTokens, p.dailyTokenLimit); reserved = true;
+        // Awareness: count the request before network I/O (a failed
+        // call still hit the provider). Warns at thresholds; the call
+        // proceeds — selection already soft-switched if it could.
+        this.noteProviderRequest(taskId, p);
         const timeoutMs = step.timeoutMs ?? 60_000;
         const timeoutSignal = AbortSignal.timeout(timeoutMs);
         const signal = userSignal ? AbortSignal.any([timeoutSignal, userSignal]) : timeoutSignal;
-        const pending = Promise.resolve().then(() => call(p, { signal }));
+        const pending = Promise.resolve().then(() => call(p, { signal,
+          noteRequest: () => this.noteProviderRequest(taskId, p) }));
         pending.catch(() => {}); // a timed-out/stopped call may still settle later
         const out = await Promise.race([pending, new Promise((_, reject) =>
           signal.addEventListener('abort', () => reject(userSignal?.aborted
@@ -291,7 +387,8 @@ export class Kernel {
             : new TimeoutError(p.id, timeoutMs)), { once: true }))]);
         if (validate && !validate(out)) throw new MalformedOutputError(p.id, 'output failed validation');
         if (out?.usageTokens != null) this.log.reconcileQuota(p.id, out.usageTokens - step.estimatedTokens);
-        this.log.append(taskId, 'model.responded', { provider: p.id, usageTokens: out?.usageTokens ?? null });
+        this.log.append(taskId, 'model.responded', { provider: p.id, usageTokens: out?.usageTokens ?? null,
+          rate: this.log.providerRate(p.id, p.limits?.rpm ?? null, this.now()) });
         return { ...out, providerId: p.id, classification: step };
       } catch (err) {
         if (!FALLBACK_CODES.has(err.code)) throw err;

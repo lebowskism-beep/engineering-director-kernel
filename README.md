@@ -39,7 +39,7 @@ limits and restarts. $0 by design. Evidence or it didn't happen.
 | Gemini 3.5 Flash-Lite | `GEMINI_API_KEY` | ~15 RPM / 500 RPD / 250K TPM | public only | volume summarization/classification |
 | Gemini 3.8 Flash | `GEMINI_API_KEY` | ~5 RPM / 20 RPD / 250K TPM | public only | scarce: hard agentic coding, architecture |
 | Groq GPT-OSS 120B | `GROQ_API_KEY` | ~10 RPM / 100 RPD / 8K TPM / 200K TPD | public, private, sensitive | reasoning/tool-calling; only sensitive-eligible member |
-| NVIDIA Nemotron 3.5 Lightning | `NVIDIA_API_KEY` | not confirmed (trial terms) | public, private | primary workhorse: execution + standard coding |
+| NVIDIA Nemotron 3.5 Lightning | `NVIDIA_API_KEY` | ~40 RPM reported (trial terms) | public, private | primary workhorse: execution + standard coding |
 
 Pool membership is whichever keys exist; the routing table below decides
 per task type. A pool member absent from a chain is fallback-only, never
@@ -75,9 +75,18 @@ is gated to `public` data only — never private or sensitive. Nemotron's
 trial terms bar sensitive data. Groq is the only pool member eligible for
 `sensitive` steps.
 
-**Quota mapping**: the kernel enforces daily tokens + cooldown only.
-RPM/TPM are not tracked proactively; a 429 triggers cooldown and fallback
-from the checkpoint. Gemini caps requests/day, not tokens/day, so its
+**Quota mapping + rate awareness**: the kernel enforces daily tokens +
+cooldown. Per-minute rates are tracked in a sliding 60s window per
+provider (actual requests, repair re-asks included): a ledger +
+plain-language warning fires at 50% of the reported limit (Nemotron
+20 of ~40/min), and at 80% (32/min) selection soft-switches to the
+next model in the routing chain until the window drops back below the
+threshold — narration says so. It is never a hard cap and never
+blocks a task: if the near-limit provider is the only eligible one
+(or all are), it still runs. `kernel.quotaState()` exposes per-provider
+daily reservation, cooldown, and current req/min for terminal display.
+A real 429 still triggers cooldown and fallback from the checkpoint.
+Gemini caps requests/day, not tokens/day, so its
 kernel daily budget is effective: RPD x ~2k tokens per typical step
 (Flash-Lite 1M, Flash 40K). Groq's budget is its real 200K TPD.
 - **Allowlisted tools**: read, search, exact-replace patch with diff budget,

@@ -983,3 +983,90 @@ test('efficiency: budget guard warns at 70%, clean stop at cap, checkpoint prese
   assert.equal(narrate({ type: 'task.loop_stopped', payload: {} }),
     'Stopped a loop instead of burning more calls');
 });
+
+// --- Rate awareness: warn at 50%, soft-switch at 80%, never block ---
+const seedRequests = (log, id, n, at) => { for (let i = 0; i < n; i++) log.recordProviderRequest(id, at); };
+
+test('rate: Nemotron reported ~40/min; warning at 50%, call proceeds', async () => {
+  assert.equal(NVIDIA_NEMOTRON.limits.rpm, 40);
+  let now = 1_000_000;
+  const nemo = new FakeProvider(NVIDIA_NEMOTRON, [{ text: 'ok' }]);
+  const k = new Kernel({ providers: [nemo.descriptor], now: () => now });
+  seedRequests(k.log, nemo.descriptor.id, 19, now);
+  const t = k.createTask('x');
+  const out = await k.modelStep(t, { ...step, taskType: 'execution' }, (p) => nemo.call());
+  assert.equal(out.providerId, nemo.descriptor.id); // 20th request: warned, not blocked
+  const warn = k.ledger(t).find(e => e.type === 'model.rate_warning');
+  assert.equal(warn.payload.threshold, 50); assert.equal(warn.payload.count, 20);
+  assert.equal(warn.payload.blocking, false);
+  assert.match(narrate(warn), /Nemotron at 20 of ~40 requests this minute \(50%\)/);
+});
+
+test('rate: at 80% selection switches models until the window resets', async () => {
+  let now = 2_000_000;
+  const nemo = new FakeProvider(NVIDIA_NEMOTRON, [{ text: 'nemo' }]);
+  const lite = new FakeProvider(GEMINI_FLASH_LITE, [{ text: 'lite' }]);
+  const k = new Kernel({ providers: [nemo.descriptor, lite.descriptor], now: () => now });
+  seedRequests(k.log, nemo.descriptor.id, 32, now); // 32/40 = 80%
+  const t = k.createTask('x');
+  const call = (p) => byIdOf(nemo, lite)[p.id].call();
+  // Execution chain is Nemotron-first; nearing the limit switches to Lite.
+  const out = await k.modelStep(t, { ...step, taskType: 'execution' }, call);
+  assert.equal(out.providerId, lite.descriptor.id);
+  assert.equal(nemo.calls, 0);
+  const sw = k.ledger(t).find(e => e.type === 'model.rate_switch');
+  assert.equal(sw.payload.provider, nemo.descriptor.id);
+  assert.equal(sw.payload.to, lite.descriptor.id);
+  assert.equal(sw.payload.count, 32); assert.equal(sw.payload.rpm, 40);
+  assert.equal(narrate(sw),
+    'Nemotron nearing its per-minute limit — switching models until it resets');
+  // Window slides past 60s: Nemotron is first choice again.
+  now += 60_001;
+  const out2 = await k.modelStep(t, { ...step, taskType: 'execution' }, call);
+  assert.equal(out2.providerId, nemo.descriptor.id);
+  assert.equal(k.quotaState().find(q => q.provider === nemo.descriptor.id).rate.count, 1);
+});
+
+test('rate: sole provider over threshold still runs, never blocked', async () => {
+  let now = 3_000_000;
+  const nemo = new FakeProvider(NVIDIA_NEMOTRON, [{ text: 'a' }, { text: 'b' }]);
+  const k = new Kernel({ providers: [nemo.descriptor], now: () => now });
+  seedRequests(k.log, nemo.descriptor.id, 40, now); // at the reported limit
+  const t = k.createTask('x');
+  const out = await k.modelStep(t, { ...step, taskType: 'execution' }, () => nemo.call());
+  assert.equal(out.providerId, nemo.descriptor.id); // 41st request proceeds
+  assert.equal(nemo.calls, 1);
+  assert.ok(!k.ledger(t).some(e => e.type === 'model.rate_switch'));
+  const warn = k.ledger(t).find(e => e.type === 'model.rate_warning');
+  assert.equal(warn.payload.threshold, 100); assert.equal(warn.payload.count, 41);
+  assert.match(narrate(warn), /past the reported ~40 — heads up, still going/);
+});
+
+test('rate: quotaState queryable per provider; window expiry frees count', () => {
+  let now = 4_000_000;
+  const k = new Kernel({ providers: [NVIDIA_NEMOTRON, GEMINI_FLASH_LITE, GEMINI_FLASH, GROQ_GPT_OSS_120B],
+    now: () => now });
+  seedRequests(k.log, NVIDIA_NEMOTRON.id, 32, now);
+  seedRequests(k.log, GEMINI_FLASH.id, 2, now);
+  const state = Object.fromEntries(k.quotaState().map(q => [q.provider, q]));
+  assert.equal(state[NVIDIA_NEMOTRON.id].rate.count, 32);
+  assert.equal(state[NVIDIA_NEMOTRON.id].rate.percent, 80);
+  assert.equal(state[NVIDIA_NEMOTRON.id].rate.level, '80');
+  assert.equal(state[GEMINI_FLASH_LITE.id].rate.rpm, 15);
+  assert.equal(state[GEMINI_FLASH.id].rate.rpm, 5);
+  assert.equal(state[GROQ_GPT_OSS_120B.id].rate.rpm, 10);
+  assert.equal(state[GROQ_GPT_OSS_120B.id].dailyTokenLimit, 200_000);
+  now += 60_001;
+  assert.equal(k.quotaState().find(q => q.provider === NVIDIA_NEMOTRON.id).rate.count, 0);
+});
+
+test('rate: repair re-ask counts as a second real request', async () => {
+  const work = syntheticWork();
+  const groq = new FakeProvider(GROQ_GPT_OSS_120B,
+    [{ malformed: true }, { action: FIX }, { action: { tool: 'done' } }]);
+  const kernel = new Kernel({ providers: [groq.descriptor] });
+  const { ok } = await runTask(kernel, new Tools(work), [groq], { goal: 'Reject empty titles' });
+  assert.equal(ok, true);
+  assert.equal(groq.calls, 3);
+  assert.equal(kernel.quotaState()[0].rate.count, 3); // original + repair + done
+});

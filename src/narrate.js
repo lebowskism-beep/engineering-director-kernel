@@ -41,6 +41,14 @@ export function narrate(event) {
     case 'task.resumed': return 'Picking up where it left off';
     case 'model.selected': return `${friendlyModel(p.provider)} is thinking…`;
     case 'model.fallback': return (FALLBACK_LINES[p.reason] ?? ((m) => `${m} stumbled — switching models`))(friendlyModel(p.from));
+    case 'model.rate_warning': {
+      const m = friendlyModel(p.provider);
+      return p.count >= p.rpm
+        ? `${m} at ${p.count} requests this minute, past the reported ~${p.rpm} — heads up, still going`
+        : `${m} at ${p.count} of ~${p.rpm} requests this minute (${p.percent}%) — heads up, still going`;
+    }
+    case 'model.rate_switch':
+      return `${friendlyModel(p.provider)} nearing its per-minute limit — switching models until it resets`;
     case 'model.no_eligible_provider': return 'No model available right now — paused safely, nothing lost';
     case 'model.repair_requested': return `${friendlyModel(p.provider)} answered in prose — asking it again for one clear action`;
     case 'action.salvaged': return `Got ${p.count} actions in one reply — working through them in order`;
