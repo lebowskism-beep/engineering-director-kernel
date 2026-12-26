@@ -30,6 +30,7 @@ const FAILURE_LINES = {
   path_escape: 'Blocked a file path outside the workspace',
   diff_too_large: 'That change was too big — asking for a smaller one',
   tool_not_allowed: 'Blocked a tool that is not on the allowlist',
+  invalid_action: 'That instruction was garbled — explaining the format and retrying',
 };
 
 export function narrate(event) {
@@ -41,6 +42,8 @@ export function narrate(event) {
     case 'model.selected': return `${friendlyModel(p.provider)} is thinking…`;
     case 'model.fallback': return (FALLBACK_LINES[p.reason] ?? ((m) => `${m} stumbled — switching models`))(friendlyModel(p.from));
     case 'model.no_eligible_provider': return 'No model available right now — paused safely, nothing lost';
+    case 'model.repair_requested': return `${friendlyModel(p.provider)} answered in prose — asking it again for one clear action`;
+    case 'action.salvaged': return `Got ${p.count} actions in one reply — working through them in order`;
     case 'action.proposed':
       switch (p.tool) {
         case 'read_file': return `Reading ${p.path ?? 'a file'}`;

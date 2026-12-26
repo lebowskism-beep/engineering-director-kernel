@@ -9,7 +9,7 @@ import { Kernel, EventLog, selectProvider } from '../src/kernel.js';
 import { Tools } from '../src/tools.js';
 import { FakeProvider, GroqProvider, NemotronProvider, GeminiFlashLiteProvider, GeminiFlashProvider,
   livePool, GEMINI_FLASH_LITE, GEMINI_FLASH, GROQ_GPT_OSS_120B, NVIDIA_NEMOTRON } from '../src/providers.js';
-import { runTask } from '../src/agent.js';
+import { runTask, parseActions, validateAction } from '../src/agent.js';
 import { narrate } from '../src/narrate.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -117,22 +117,26 @@ test('kernel enforces timeout on a hanging provider', async () => {
 
 test('malformed model output falls back; task still completes', async () => {
   const work = syntheticWork();
-  const groq = forcedFirst(new FakeProvider(GROQ_GPT_OSS_120B, [{ malformed: true }]));
+  // Two malformed replies: the original plus the one repair re-ask.
+  const groq = forcedFirst(new FakeProvider(GROQ_GPT_OSS_120B, [{ malformed: true }, { malformed: true }]));
   const lite = new FakeProvider(GEMINI_FLASH_LITE, [{ action: FIX }, { action: { tool: 'done' } }]);
   const kernel = new Kernel({ providers: [groq.descriptor, lite.descriptor] });
   const { ok, ledger } = await runTask(kernel, new Tools(work), [groq, lite], { goal: 'Reject empty titles' });
   assert.equal(ok, true);
+  assert.equal(groq.calls, 2); // original + exactly one repair re-ask
+  assert.ok(ledger.some(e => e.type === 'model.repair_requested' && e.payload.provider === groq.descriptor.id));
   assert.ok(ledger.some(e => e.type === 'model.fallback' && e.payload.reason === 'malformed_output'));
 });
 
 test('malformed everywhere stops cleanly at checkpoint', async () => {
   const work = syntheticWork();
-  const groq = new FakeProvider(GROQ_GPT_OSS_120B, [{ malformed: true }]);
-  const lite = new FakeProvider(GEMINI_FLASH_LITE, [{ malformed: true }]);
+  const groq = new FakeProvider(GROQ_GPT_OSS_120B, [{ malformed: true }, { malformed: true }]);
+  const lite = new FakeProvider(GEMINI_FLASH_LITE, [{ malformed: true }, { malformed: true }]);
   const kernel = new Kernel({ providers: [groq.descriptor, lite.descriptor] });
   await assert.rejects(runTask(kernel, new Tools(work), [groq, lite], { goal: 'x' }),
     (e) => e.code === 'fallback_exhausted' && e.cause === 'malformed_output');
-  assert.equal(groq.calls, 1); assert.equal(lite.calls, 1); // never retried within a step
+  // Each provider: original + one repair re-ask, then fallback — no more.
+  assert.equal(groq.calls, 2); assert.equal(lite.calls, 2);
 });
 
 test('quota exhaustion mid-task routes next step to other provider', async () => {
@@ -674,4 +678,116 @@ test('narrate: helper lines are prefixed in the parent feed', async () => {
   assert.ok(lines.includes('Asking a helper to explore…'), JSON.stringify(lines));
   assert.ok(lines.includes('Helper — reading a.js'), JSON.stringify(lines));
   assert.ok(lines.includes('Helper reported back ✓'), JSON.stringify(lines));
+});
+
+// --- Format discipline: tolerant-first salvage + repair -------------------
+
+test('salvage: prose + think tags + fences around an action are accepted', async () => {
+  const work = syntheticWork();
+  const text = '<think>I should read the file first, then patch it. ' +
+    '{"tool":"search","args":{"pattern":"decoy inside think block"}}</think>\n' +
+    'Sure! Here is my plan: first I will fix the validation.\n```json\n' +
+    JSON.stringify(FIX) + '\n```\nThat should do it, let me know!';
+  const fake = new FakeProvider(GROQ_GPT_OSS_120B,
+    [{ text }, { text: 'All done now. {"tool":"done","args":{"summary":"fixed"}}' }]);
+  const kernel = new Kernel({ providers: [fake.descriptor] });
+  const { ok, ledger } = await runTask(kernel, new Tools(work), [fake], { goal: 'Reject empty titles' });
+  assert.equal(ok, true);
+  assert.equal(fake.calls, 2); // no repair, no rejection for prose
+  assert.ok(!ledger.some(e => e.type === 'model.repair_requested'));
+  assert.ok(!ledger.some(e => e.type === 'model.fallback'));
+  // The decoy action inside the think block was stripped, never executed.
+  assert.ok(!ledger.some(e => e.type === 'action.proposed' && e.payload.tool === 'search'));
+});
+
+test('salvage: multiple actions in one reply queue and execute in order, one model call', async () => {
+  const work = syntheticWork();
+  const bundled = 'Reading both files, then patching:\n' +
+    '{"tool":"read_file","args":{"path":"src/tasks.js"}}\n' +
+    '{"tool":"read_file","args":{"path":"test/tasks.test.js"}}\n' +
+    JSON.stringify(FIX) + '\n' +
+    '{"tool":"done","args":{"summary":"fixed"}}';
+  const fake = new FakeProvider(GROQ_GPT_OSS_120B, [{ text: bundled }]);
+  const kernel = new Kernel({ providers: [fake.descriptor] });
+  const { ok, ledger } = await runTask(kernel, new Tools(work), [fake], { goal: 'Reject empty titles' });
+  assert.equal(ok, true);
+  assert.equal(fake.calls, 1); // queued actions cost no extra model calls
+  const proposed = ledger.filter(e => e.type === 'action.proposed').map(e => e.payload.tool);
+  assert.deepEqual(proposed, ['read_file', 'read_file', 'apply_patch', 'done']);
+  const salvaged = ledger.find(e => e.type === 'action.salvaged');
+  assert.equal(salvaged.payload.count, 4); assert.equal(salvaged.payload.queued, 3);
+});
+
+test('salvage: parseActions extracts all balanced actions, skips prose objects', () => {
+  const out = { text: 'note {"unrelated":true} then {"tool":"search","args":{"pattern":"a{b}c"}} ' +
+    'and {"tool":"done","args":{}} trailing {broken' };
+  assert.deepEqual(parseActions(out).map(a => a.tool), ['search', 'done']);
+  assert.deepEqual(parseActions({ text: 'pure prose, no action at all' }), []);
+  assert.equal(validateAction({ tool: 'read_file', args: { path: 'x.js' } }), null);
+  assert.match(validateAction({ tool: 'apply_patch', args: { path: 'x.js' } }), /args\.find/);
+  assert.match(validateAction({ tool: 'explode', args: {} }), /unknown tool "explode"/);
+});
+
+test('repair: no-action reply gets one repair re-ask to same provider, then succeeds', async () => {
+  const work = syntheticWork();
+  const prompts = [];
+  const fake = new FakeProvider(GROQ_GPT_OSS_120B, [
+    { text: 'I think the bug is in the validation logic. Let me explain at length…' },
+    { action: FIX },
+    { action: { tool: 'done' } },
+  ]);
+  const origCall = fake.call.bind(fake);
+  fake.call = async (req, opts) => { prompts.push(req.prompt); return origCall(req, opts); };
+  const kernel = new Kernel({ providers: [fake.descriptor] });
+  const { ok, ledger } = await runTask(kernel, new Tools(work), [fake], { goal: 'Reject empty titles' });
+  assert.equal(ok, true);
+  assert.equal(fake.calls, 3); // prose + repair + done; same provider throughout
+  assert.match(prompts[1], /Your last reply had no valid action/);
+  assert.match(prompts[1], /exactly one JSON action, no prose/);
+  assert.match(prompts[1], /explain at length/); // truncated original included
+  assert.ok(ledger.some(e => e.type === 'model.repair_requested'));
+  assert.ok(!ledger.some(e => e.type === 'model.fallback'));
+});
+
+test('repair: repair also fails -> malformed fallback to next provider', async () => {
+  const work = syntheticWork();
+  const groq = new FakeProvider(GROQ_GPT_OSS_120B,
+    [{ text: 'prose only' }, { text: 'still prose, sorry' }]);
+  const lite = new FakeProvider(GEMINI_FLASH_LITE, [{ action: FIX }, { action: { tool: 'done' } }]);
+  const kernel = new Kernel({ providers: [groq.descriptor, lite.descriptor] });
+  const { ok, ledger } = await runTask(kernel, new Tools(work), [groq, lite], { goal: 'Reject empty titles' });
+  assert.equal(ok, true);
+  assert.equal(groq.calls, 2); // original + one repair, then fallback
+  assert.ok(ledger.some(e => e.type === 'model.fallback' &&
+    e.payload.reason === 'malformed_output' && e.payload.from === groq.descriptor.id));
+});
+
+test('feedback: invalid tool/args gets specific feedback, next step debug, task survives', async () => {
+  const work = syntheticWork();
+  const prompts = [];
+  const fake = new FakeProvider(GROQ_GPT_OSS_120B, [
+    { text: '{"tool":"apply_patch","args":{"path":"src/tasks.js"}}' }, // missing find/replace
+    { text: '{"tool":"explode","args":{}}' }, // unknown tool
+    { action: FIX },
+    { action: { tool: 'done' } },
+  ]);
+  const origCall = fake.call.bind(fake);
+  fake.call = async (req, opts) => { prompts.push(req.prompt); return origCall(req, opts); };
+  const kernel = new Kernel({ providers: [fake.descriptor] });
+  const { ok, ledger } = await runTask(kernel, new Tools(work), [fake], { goal: 'Reject empty titles' });
+  assert.equal(ok, true);
+  assert.equal(fake.calls, 4); // feedback steps, no death, no provider fallback
+  assert.ok(!ledger.some(e => e.type === 'model.fallback'));
+  const invalid = ledger.filter(e => e.type === 'action.failed' && e.payload.code === 'invalid_action');
+  assert.equal(invalid.length, 2);
+  assert.match(invalid[0].payload.message, /apply_patch requires args\.find/);
+  assert.match(invalid[1].payload.message, /unknown tool "explode"/);
+  // The model saw the exact problem + valid tools/schema example.
+  assert.match(prompts[1], /apply_patch requires args\.find/);
+  assert.match(prompts[1], /Valid tools:/);
+  assert.match(prompts[1], /\{"tool":"read_file","args":\{"path":"src\/x\.js"\}\}/);
+  assert.match(prompts[2], /unknown tool "explode"/);
+  // Steps after invalid actions classify as debug.
+  const types = ledger.filter(e => e.type === 'model.selected').map(e => e.payload.taskType);
+  assert.deepEqual(types, ['plan', 'debug', 'debug', 'execution']);
 });

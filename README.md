@@ -82,11 +82,17 @@ kernel daily budget is effective: RPD x ~2k tokens per typical step
 (Flash-Lite 1M, Flash 40K). Groq's budget is its real 200K TPD.
 - **Allowlisted tools**: read, search, exact-replace patch with diff budget,
   run tests. Paths confined to the workspace. Models propose; kernel disposes.
+- **Format discipline, tolerant-first**: prompt demands one JSON action,
+  parser forgives prose/think tags/code fences and salvages every action
+  in a bundled reply into an execution queue (no extra model calls). A
+  reply with zero salvageable actions gets one repair re-ask to the same
+  provider before malformed-output fallback; invalid tool/args returns
+  specific schema feedback as a debug-step observation, never task death.
 
 ## Run it
 
 ```sh
-npm test     # 41 tests: routing, gates, quota, fallback, escalation, restart-resume, adapter, e2e
+npm test     # 47 tests: routing, gates, quota, fallback, escalation, restart-resume, adapter, e2e
 npm run demo # Groq rate-limits -> Nemotron fallback -> planted defect fixed
 npm run live # real acceptance vs examples/synthetic; pool = whichever of
              # GEMINI_API_KEY / GROQ_API_KEY / NVIDIA_API_KEY are in env
