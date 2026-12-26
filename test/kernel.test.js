@@ -1260,6 +1260,20 @@ test('knowledge: digest+slices within 1500-token budget, wired by taskType', asy
   assert.match(KNOWLEDGE_DIGEST, /Evidence or it didn't happen/);
   assert.match(knowledgeFor('game'), /GAME SLICE/);
   assert.match(knowledgeFor('ui'), /GRAPHICS SLICE/); // alias
+  // All-branches research gates (2026-12-25) with hard numbers.
+  assert.match(KNOWLEDGE_DIGEST, /LCP<=2\.5s INP<=200ms CLS<=0\.1/);
+  assert.match(KNOWLEDGE_DIGEST, /JS<=170KB/);
+  assert.match(KNOWLEDGE_DIGEST, /Netlify rejected/);
+  assert.match(knowledgeFor('website'), /5-second test/);
+  assert.match(knowledgeFor('landing'), /WEBSITE\/LANDING SLICE/);
+  assert.match(knowledgeFor('app'), /6 states/);
+  assert.match(knowledgeFor('app'), /192\/512/);
+  assert.match(knowledgeFor('desktop'), /DPI 100\/150\/200%/);
+  assert.match(knowledgeFor('code'), /Argon2id 19MiB/);
+  assert.match(knowledgeFor('backend'), /Idempotency-Key/);
+  assert.match(knowledgeFor('cli'), /stdout machine stderr human/);
+  for (const t of ['backend', 'cli', 'desktop', 'landing', 'webapp', 'pwa'])
+    assert.ok(estimateTokens(knowledgeFor(t)) <= 1500, `${t} over budget`);
   assert.equal(knowledgeFor('nope'), KNOWLEDGE_DIGEST); // unknown -> core only
   assert.deepEqual(Object.keys(KNOWLEDGE_SLICES).sort(), ['app', 'code', 'game', 'graphics', 'website']);
   // Wired: a game task's system prompt carries digest + game slice.
