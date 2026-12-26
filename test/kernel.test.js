@@ -1350,3 +1350,77 @@ test('foss: discovery libre/open-weight preference in quarantine ordering', () =
   for (const t of ['game', 'app', 'website', 'code', 'graphics'])
     assert.ok(estimateTokens(knowledgeFor(t)) <= 1500, `${t} over budget`);
 });
+
+test('self-review: reject -> one repair round -> different-family approve', async () => {
+  const work = syntheticWork();
+  // Flash authors fix, Nemotron claims done, Groq (diff family) rejects,
+  // author repairs (comment patch), claims done, Groq approves.
+  const flash = new FakeProvider(GEMINI_FLASH, [{ action: FIX },
+    { action: { tool: 'apply_patch', args: { path: 'src/tasks.js',
+      find: "input.title.trim() === ''", replace: "input.title.trim().length === 0" } } }]);
+  const nemo = new FakeProvider(NVIDIA_NEMOTRON, [
+    { action: { tool: 'done' } }, { action: { tool: 'done' } }]);
+  const groq = new FakeProvider(GROQ_GPT_OSS_120B, [
+    { text: '{"approve":false,"reason":"trim check is opaque"}' },
+    { text: '{"approve":true}' }]);
+  const kernel = new Kernel({ providers: [flash.descriptor, nemo.descriptor, groq.descriptor] });
+  const { ok, ledger } = await runTask(kernel, new Tools(work), [flash, nemo, groq],
+    { goal: 'Reject empty titles' }); // review default ON
+  assert.equal(ok, true);
+  const reviews = ledger.filter(e => e.type === 'task.reviewed');
+  assert.equal(reviews.length, 2);
+  assert.equal(reviews[0].payload.approve, false);
+  assert.equal(reviews[1].payload.approve, true);
+  assert.ok(reviews.every(e => e.payload.differentFamily));
+  assert.ok(ledger.some(e => e.type === 'task.review_requested' && e.payload.diffBytes > 0));
+  // Reviewer actually saw the diff.
+  assert.match(groq.requests[0].req.prompt, /Diff \(before -> after\)/);
+  assert.match(groq.requests[0].req.prompt, /src\/tasks\.js/);
+});
+
+test('self-review: second rejection exhausts the one repair round, not-ok', async () => {
+  const work = syntheticWork();
+  const flash = new FakeProvider(GEMINI_FLASH, [{ action: FIX }, { action: { tool: 'done' } }]);
+  const nemo = new FakeProvider(NVIDIA_NEMOTRON, [{ action: { tool: 'done' } }]);
+  const groq = new FakeProvider(GROQ_GPT_OSS_120B, [
+    { text: '{"approve":false,"reason":"nope"}' },
+    { text: '{"approve":false,"reason":"still nope"}' }]);
+  const kernel = new Kernel({ providers: [flash.descriptor, nemo.descriptor, groq.descriptor] });
+  const r = await runTask(kernel, new Tools(work), [flash, nemo, groq], { goal: 'Reject empty titles' });
+  assert.equal(r.ok, false);
+  assert.equal(r.reviewRejected, true);
+  assert.ok(r.ledger.some(e => e.type === 'task.review_repair_exhausted'));
+});
+
+test('self-review: no different family in pool -> skipped, ledgered, task completes', async () => {
+  const work = syntheticWork();
+  const fake = new FakeProvider(GROQ_GPT_OSS_120B, [{ action: FIX }, { action: { tool: 'done' } }]);
+  const kernel = new Kernel({ providers: [fake.descriptor] });
+  const { ok, ledger } = await runTask(kernel, new Tools(work), [fake], { goal: 'Reject empty titles' });
+  assert.equal(ok, true);
+  assert.ok(ledger.some(e => e.type === 'task.review_skipped'));
+  assert.ok(!ledger.some(e => e.type === 'task.reviewed'));
+  assert.match(KNOWLEDGE_DIGEST, /Self-review\/visual-QA pre-done/);
+});
+
+test('visualqa: contrast, overflow, targets, viewport gates', async () => {
+  const { auditHtml, visualQaGate, contrastRatio, parseColor, SCREENSHOT_SPEC } =
+    await import('../src/visualqa.js');
+  assert.equal(contrastRatio('#000', '#fff'), 21);
+  assert.ok(contrastRatio('#39ff7a', '#070a10') >= 4.5);
+  assert.deepEqual(parseColor('rgb(57,255,122)'), [57, 255, 122]);
+  assert.equal(contrastRatio('banana', '#fff'), null);
+  const bad = `<html><head><style>
+    .card{width:600px;color:#777777;background:#888888}
+    button{height:30px} input{font-size:12px}
+    </style></head><body><img src="x.png"><button>Go</button></body></html>`;
+  const r = auditHtml(bad);
+  assert.equal(r.ok, false);
+  for (const code of ['viewport', 'overflow', 'contrast', 'target', 'input-zoom'])
+    assert.ok(r.issues.some(i => i.code === code && i.severity === 'fail'), code);
+  const good = `<meta name="viewport" content="width=device-width, initial-scale=1">
+    <style>body{background:#070a10;color:#f2f7fb}.btn{min-height:48px;color:#070a10;background:#39ff7a}
+    input{font-size:16px}</style><img src="x.png" alt="x"><button class="btn">Go</button>`;
+  assert.equal(visualQaGate(good).ok, true, JSON.stringify(auditHtml(good).issues));
+  assert.equal(SCREENSHOT_SPEC.viewports[0].width, 390);
+});

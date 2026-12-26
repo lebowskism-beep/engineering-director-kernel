@@ -70,7 +70,10 @@ export function narrate(event) {
       if (p.name === 'verified') return p.state?.testsOk ? 'Tests passed ✓' : "Tests didn't pass yet — figuring out why";
       return null;
     case 'task.failed_verification': return null; // checkpoint line already said it
+    case 'task.review_requested': return 'A different model is reviewing the work…';
     case 'task.reviewed': return p.approve ? 'Reviewer approved ✓' : 'Reviewer sent it back for fixes';
+    case 'task.review_repair_exhausted': return 'Reviewer still not satisfied after fixes — stopping with work preserved';
+    case 'task.review_skipped': return null;
     case 'task.delegation_result': return p.ok ? 'Helper reported back ✓' : "Helper couldn't finish — carrying on";
     case 'task.completed': return p.summary && p.summary !== 'done' ? `Done ✓ ${clip(p.summary)}` : 'Done ✓';
     case 'task.stopped': return 'Stopped — nothing more will change';

@@ -8,6 +8,7 @@ import { knowledgeFor } from './knowledge.js';
 export { knowledgeFor, KNOWLEDGE_DIGEST, KNOWLEDGE_SLICES } from './knowledge.js';
 export { repoMap, trimObservation, compactHistory } from './efficiency.js';
 export { narrate } from './narrate.js';
+export { auditHtml, visualQaGate, contrastRatio, SCREENSHOT_SPEC } from './visualqa.js';
 
 const SYSTEM = `You are an autonomous coding agent. Reply with exactly one JSON action, no markdown, no prose:
 {"tool":"read_file","args":{"path":"src/x.js"}}
@@ -121,7 +122,7 @@ export async function runTask(kernel, tools, adapters, opts) {
   finally { unsubscribe(); }
 }
 
-async function runTaskInner(kernel, tools, adapters, { goal, dataClass = 'public', maxSteps = 8, taskId = null, timeoutMs = 60_000, review = false, signal = null, depth = 0, write = true, budgetTokens = null, budgetCalls = null, taskType = null, parentTaskId = null, onEvent = null }) {
+async function runTaskInner(kernel, tools, adapters, { goal, dataClass = 'public', maxSteps = 8, taskId = null, timeoutMs = 60_000, review = true, signal = null, depth = 0, write = true, budgetTokens = null, budgetCalls = null, taskType = null, parentTaskId = null, onEvent = null }) {
   // Budget guard: soft caps per task (delegate passes its own token cap).
   // Warning at 70%, clean stop at cap, checkpoint preserved. Queued
   // salvaged actions drain free even at cap — they cost no calls.
@@ -135,7 +136,7 @@ async function runTaskInner(kernel, tools, adapters, { goal, dataClass = 'public
   // Step classification state (routing table decides the model): first
   // step plans, failures turn the next step into debug, routine
   // read/patch steps are execution-layer work (Nemotron's proven role).
-  let failures = 0, pendingDebug = false, reviews = 0, usageTokens = 0;
+  let failures = 0, pendingDebug = false, reviews = 0, reviewSkipLogged = false, usageTokens = 0;
   let modelCalls = 0, warned70 = false, packet = null, changeCount = 0, lastTest = null;
   const seenActions = new Map(); // actionKey -> count (loop detection)
   const dedupedRepeats = new Map(); // actionKey -> deduped/cache-served repeats
@@ -384,21 +385,50 @@ async function runTaskInner(kernel, tools, adapters, { goal, dataClass = 'public
         history.push(`done claimed but tests FAILED:\n${tail(tests.result)}`);
         continue;
       }
-      if (review && reviews < 2) {
-        // Adversarial review: routing chain starts with a different
-        // family than the author when an eligible one exists.
-        reviews++;
-        const verdict = await kernel.modelStep(taskId,
-          { taskType: 'review', dataClass, needsStructured: true,
-            contextTokens: stepContextTokens, estimatedTokens: 1000, authorFamily, timeoutMs, signal },
-          (p, opts) => { modelCalls++; return byId.get(p.id).call({ system: 'You are an adversarial reviewer. Reply with exactly one JSON object: {"approve":true} or {"approve":false,"reason":"..."}', prompt: `Goal: ${goal}\nHistory:\n${compactHistory(history)}\nTests pass. Approve completion?` }, opts); },
-          (o) => parseVerdict(o) != null);
-        const v = parseVerdict(verdict);
-        kernel.log.append(taskId, 'task.reviewed', { provider: verdict.providerId, authorFamily, approve: v.approve, reason: v.reason ?? null });
-        if (!v.approve) {
-          failures++; pendingDebug = true;
-          history.push(`reviewer (${verdict.providerId}) rejected completion: ${v.reason ?? 'no reason given'}`);
-          continue;
+      // Self-review loop (default on, review:false opts out): a
+      // different-family model critiques the actual diff against the
+      // goal + gates. One repair round max: reject -> author fixes ->
+      // re-review; a second rejection ends the task not-ok with the
+      // evidence preserved (never an infinite critique loop, never
+      // same-family rubber-stamp — no different family in pool = skip,
+      // ledgered). Delegates skip: the parent review covers their diff.
+      if (review && depth === 0 && changeCount > 0 && reviews < 2) {
+        const reviewerPool = kernel.providers.filter(p => !p.dormant && p.family && p.family !== authorFamily);
+        if (!reviewerPool.length) {
+          if (!reviewSkipLogged) { reviewSkipLogged = true;
+            kernel.log.append(taskId, 'task.review_skipped', { reason: 'no_different_family_provider', authorFamily }); }
+        } else {
+          reviews++;
+          const diff = buildDiff(tools);
+          kernel.log.append(taskId, 'task.review_requested', { authorFamily, round: reviews,
+            repairRound: reviews - 1, diffBytes: diff.length, files: tools.changesList().map(c => c.path) });
+          let verdict;
+          try { verdict = await kernel.modelStep(taskId,
+            { taskType: 'review', dataClass, needsStructured: true,
+              contextTokens: stepContextTokens + Math.ceil(diff.length / 4), estimatedTokens: 1000, authorFamily, timeoutMs, signal },
+            (p, opts) => { modelCalls++; return byId.get(p.id).call({ system: 'You are an adversarial reviewer from a different model family than the author. Critique the diff against the goal and gates: correctness, missing requirements, broken states, security, visual/layout (overflow, contrast >=4.5, targets >=44px, one scroll region), fake-done. Approve only if it truly meets the goal. Reply with exactly one JSON object: {"approve":true} or {"approve":false,"reason":"specific fixable defect"}', prompt: `Goal: ${goal}\nTask type: ${taskType ?? 'code'}\nDiff (before -> after):\n${diff}\nHistory:\n${compactHistory(history)}\nTests pass. Approve completion?` }, opts); },
+            (o) => parseVerdict(o) != null); }
+          catch (err) { if (err.code === 'task_stopped') throw err;
+            kernel.log.append(taskId, 'task.review_failed', { code: err.code ?? 'error', message: err.message, round: reviews });
+            verdict = null; }
+          if (!verdict) { /* reviewer unavailable: tests are ground truth, complete labeled */ }
+          else { const v = parseVerdict(verdict);
+          const reviewerFamily = kernel.providers.find(p => p.id === verdict.providerId)?.family ?? null;
+          kernel.log.append(taskId, 'task.reviewed', { provider: verdict.providerId, authorFamily,
+            reviewerFamily, differentFamily: reviewerFamily !== authorFamily,
+            approve: v.approve, reason: v.reason ?? null, round: reviews });
+          if (!v.approve) {
+            if (reviews >= 2) { // the one repair round is spent
+              kernel.log.append(taskId, 'task.review_repair_exhausted', { reason: v.reason ?? null, rounds: reviews });
+              kernel.checkpoint(taskId, 'review-rejected', { reason: v.reason ?? null });
+              return { taskId, ok: false, reviewRejected: true, usageTokens, filesRead,
+                summary: `Self-review rejected after one repair round: ${v.reason ?? 'no reason given'} — changes preserved for inspection/rollback.`,
+                ledger: kernel.ledger(taskId) };
+            }
+            failures++; pendingDebug = true;
+            history.push(`SELF-REVIEW repair round (reviewer ${verdict.providerId}, different family) rejected completion: ${v.reason ?? 'no reason given'}. Fix exactly this defect, re-verify, then done. One repair round only.`);
+            continue;
+          } }
         }
       }
       kernel.log.append(taskId, 'task.completed', { testsOk: true, summary, depth, parentTaskId });
@@ -488,6 +518,24 @@ export function rollbackTask(kernel, tools, taskId, onEvent = null) {
   const event = kernel.log.append(taskId, 'task.rolled_back', { restored, removed });
   onEvent?.(narrate(event), event);
   return { taskId, restored, removed, alreadyRolledBack: false };
+}
+/** Compact before->after diff of everything this task changed, for the
+ *  reviewer. Line-set based (added/removed), clipped — evidence, not art. */
+export function buildDiff(tools, maxChars = 6000) {
+  const parts = [];
+  for (const { path, before } of tools.changesList()) {
+    let after = null;
+    try { after = tools.readFile(path); } catch { /* deleted */ }
+    const beforeLines = new Set((before ?? '').split('\n'));
+    const afterLines = new Set((after ?? '').split('\n'));
+    const removed = [...beforeLines].filter(l => !afterLines.has(l)).slice(0, 40);
+    const added = [...afterLines].filter(l => !beforeLines.has(l)).slice(0, 40);
+    parts.push(`--- ${path}${before === null ? ' (created)' : ''}${after === null ? ' (deleted)' : ''}\n` +
+      removed.map(l => `- ${l}`).join('\n') + (removed.length && added.length ? '\n' : '') +
+      added.map(l => `+ ${l}`).join('\n'));
+  }
+  const diff = parts.join('\n\n') || '(no file changes)';
+  return diff.length > maxChars ? `${diff.slice(0, maxChars)}\n…[diff clipped]` : diff;
 }
 export function parseVerdict(out) {
   if (typeof out?.action?.approve === 'boolean') return out.action;

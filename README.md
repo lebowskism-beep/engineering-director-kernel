@@ -249,7 +249,7 @@ scripted fake providers (57 tests):
 
 ## Knowledge digest
 
-Every task prompt carries the distilled AutoDev playbook (`src/knowledge.js`, core + task-type slice for game/app/website/code/graphics, <=1500 tokens): evidence-or-it-didnt-happen, small verified steps, architecture, APIs/quota, security, mobile-first UI, games, deployment, pitfalls with fixes. Full reference: `autodev-knowledge/PLAYBOOK.md` + `checklists.md` (preflight/beauty/security/ship gates).
+Every task prompt carries the distilled AutoDev playbook (`src/knowledge.js`, core + task-type slice for game/app/website/code/graphics, <=1500 tokens): evidence-or-it-didnt-happen, small verified steps, architecture, APIs/quota, security, mobile-first UI, games, deployment, pitfalls with fixes. Full reference: `autodev-knowledge/PLAYBOOK.md` + `checklists.md` (preflight/beauty/security/ship gates) + `ROADMAP.md` (next buildable categories + capability upgrades). Self-review loop (default on, `review:false` opts out): after tests pass a different-family model critiques the actual diff vs goal/gates, one repair round max, second rejection ends not-ok with evidence preserved; no different family in pool = ledgered skip. Visual QA (`src/visualqa.js`): pure overflow/contrast/target/viewport assertions over generated HTML + screenshot spec (390x844, 1280x800) for headless runs.
 
 ## License — free as in gratis, free as in libre
 
