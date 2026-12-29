@@ -13,6 +13,7 @@ import { Tools } from './tools.js';
 import { FakeProvider, livePoolProbed, GROQ_GPT_OSS_120B, GEMINI_FLASH_LITE } from './providers.js';
 import { runTask } from './agent.js';
 import { integrateCandidate, DEFAULT_REGISTRY_PATH } from './discovery.js';
+import { runAcademy } from './academy.js';
 
 const GOAL = 'Fix POST /tasks validation in src/tasks.js so empty and whitespace-only titles are rejected with status 400; existing tests must pass.';
 const here = dirname(fileURLToPath(import.meta.url));
@@ -65,6 +66,9 @@ if (mode === 'demo') {
     console.error(`State preserved. Ledger DB: ${join(work, 'ledger.db')}`);
     process.exit(1);
   }
+} else if (mode === 'academy') {
+  // Run one resumable Academy module: academy run|status|approve.
+  process.exit(await runAcademy(process.argv.slice(3)));
 } else if (mode === 'discover') {
   // node src/cli.js discover <candidates.json> [--registry <path>]
   // Validates + integrates discovery candidates into models.json.
@@ -95,6 +99,6 @@ if (mode === 'demo') {
   console.log(`Registry: ${registryPath}`);
   process.exit(rejected ? 1 : 0);
 } else {
-  console.error(`Unknown mode "${mode}". Use: demo | live | discover`);
+  console.error(`Unknown mode "${mode}". Use: demo | live | discover | academy`);
   process.exit(2);
 }
