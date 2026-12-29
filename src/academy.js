@@ -164,12 +164,29 @@ export async function runAcademy(argv = process.argv.slice(3)) {
     console.log(`Provider pool: ${adapters.map((a) => a.descriptor.id).join(', ')}`);
 
     try {
-      const tools = new Tools(workspace, { testCommand });
-      const result = await runTask(kernel, tools, adapters, {
-        goal: taskGoal(module), taskId, taskType: 'code', maxSteps,
-        budgetTokens, budgetCalls, review: true, requireChange: true,
-        onEvent: (message) => console.log(message)
-      });
+      const existingEvents = kernel.ledger(taskId);
+      const alreadyCompleted = existingEvents.find((event) => event.type === 'task.completed');
+      let result;
+      if (alreadyCompleted) {
+        // Recover the narrow crash window after the kernel committed task.completed
+        // but before the Academy state file recorded the pending review.
+        result = { ok: true, summary: alreadyCompleted.payload.summary ?? 'completed (recovered from durable ledger)', ledger: existingEvents };
+      } else {
+        const tools = new Tools(workspace, { testCommand });
+        // Rehydrate the diff baseline from durable file.changed events. Without
+        // this, a resumed process would lose the prior patch set and the
+        // kernel's fake-done/self-review gates would see an empty diff.
+        for (const event of existingEvents) {
+          if (event.type === 'file.changed' && !tools.changes.has(event.payload.path)) {
+            tools.changes.set(event.payload.path, event.payload.before ?? null);
+          }
+        }
+        result = await runTask(kernel, tools, adapters, {
+          goal: taskGoal(module), taskId, taskType: 'code', maxSteps,
+          budgetTokens, budgetCalls, review: true, requireChange: true,
+          onEvent: (message) => console.log(message)
+        });
+      }
       const reportDir = join(stateDir, 'reports');
       mkdirSync(reportDir, { recursive: true, mode: 0o700 });
       const reportPath = join(reportDir, `${taskId}.json`);
