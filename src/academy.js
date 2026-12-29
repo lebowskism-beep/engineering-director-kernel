@@ -113,6 +113,7 @@ export async function runAcademy(argv = process.argv.slice(3)) {
       const missing = (module.prerequisites ?? []).filter((id) => !state.verified[id]);
       if (missing.length) throw new Error(`prerequisites not verified: ${missing.join(', ')}`);
       const evidencePath = resolve(args.evidence);
+      if (inside(workspace, evidencePath)) throw new Error('approval evidence must be outside the agent workspace');
       if (!existsSync(evidencePath)) throw new Error(`evidence not found: ${evidencePath}`);
       const { createHash } = await import('node:crypto');
       const evidenceHash = createHash('sha256').update(readFileSync(evidencePath)).digest('hex');
@@ -149,9 +150,14 @@ export async function runAcademy(argv = process.argv.slice(3)) {
     state.active_module_id = module.id;
     persist(statePath, state);
 
-    const maxSteps = Math.max(1, Math.min(20, Number(args.maxSteps ?? 8)));
-    const budgetTokens = Math.max(1000, Math.min(50000, Number(args.budgetTokens ?? 12000)));
-    const budgetCalls = Math.max(1, Math.min(30, Number(args.budgetCalls ?? 10)));
+    const boundedInt = (raw, fallback, min, max, label) => {
+      const value = raw === undefined ? fallback : Number(raw);
+      if (!Number.isInteger(value) || value < min || value > max) throw new Error(`${label} must be an integer from ${min} to ${max}`);
+      return value;
+    };
+    const maxSteps = boundedInt(args.maxSteps, 8, 1, 20, 'max-steps');
+    const budgetTokens = boundedInt(args.budgetTokens, 12000, 1000, 50000, 'budget-tokens');
+    const budgetCalls = boundedInt(args.budgetCalls, 10, 1, 30, 'budget-calls');
     const testCommand = testCommandFromEnv();
     console.log(`Apprentice Academy: ${module.id} | task ${taskId}`);
     console.log(`Workspace: ${workspace}`);
