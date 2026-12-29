@@ -9,7 +9,8 @@
     "demo": "node src/cli.js demo",
     "live": "node src/cli.js live",
     "test": "node --test test/kernel.test.js",
-    "discover": "node src/cli.js discover"
+    "discover": "node src/cli.js discover",
+    "academy": "node src/cli.js academy"
   },
   "type": "module",
   "version": "0.1.0",
