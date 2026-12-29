@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { EventLog, Kernel } from './kernel.js';
@@ -25,7 +25,7 @@ function writeJsonAtomic(path, value) {
   mkdirSync(dirname(path), { recursive: true });
   const temp = path + '.tmp';
   writeFileSync(temp, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
-  writeFileSync(path, readFileSync(temp), { mode: 0o600 });
+  renameSync(temp, path);
 }
 
 function parseFlags(argv) {
