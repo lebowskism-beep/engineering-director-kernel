@@ -54,9 +54,11 @@ function taskGoal(module) {
     'Acceptance objectives:',
     ...module.checks.map((check) => `- ${check}`),
     '',
-    'Operate only inside the assigned workspace. Read relevant project instructions first. Break the work into a small, testable vertical slice. Explain the plan, implement it, run the configured test command, diagnose failures, and repair them without weakening requirements.',
-    'Do not use paid services, change providers or credentials, install unapproved dependencies, access secrets, modify this runner, or deploy production. Do not claim a check passed without observed output. Preserve work and stop at the last checkpoint if blocked.',
-    'At completion report changed files, test commands and exit codes, source hashes, limitations, and an unseen transfer exercise. A successful task run is pending independent module approval, not automatic mastery.'
+    `First teach the topic: create academy-notes/${module.id}.md with prerequisite concepts, precise definitions, a worked example, common failure modes, and a short explanation in your own words. Distinguish established facts from assumptions. Cite references actually consulted; if no reference access is available, say so rather than inventing citations.`,
+    'Then practice: create a guided exercise with its explanation, an independent exercise, and an unseen transfer problem. Do not include the transfer solution in the student notes.',
+    'Then build: implement the module deliverable as a small, testable vertical slice. Read relevant project instructions first, explain the plan, run the configured test command, diagnose failures, and repair them without weakening requirements.',
+    'Operate only inside the assigned workspace. Do not use paid services, change providers or credentials, install unapproved dependencies, access secrets, modify this runner, or deploy production. Do not claim a check passed without observed output. Preserve work and stop at the last checkpoint if blocked.',
+    'At completion report changed files, test commands and exit codes, source hashes, limitations, and an unseen transfer exercise. A successful task run is pending independent module approval, not automatic mastery. Learning is recorded in workspace artifacts and evidence; this process does not update model weights.'
   ].join('\n');
 }
 
