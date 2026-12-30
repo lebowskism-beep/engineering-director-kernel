@@ -1,6 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { EventLog, Kernel } from './kernel.js';
 import { runTask } from './agent.js';
 import { Tools } from './tools.js';
@@ -41,7 +41,30 @@ function parseFlags(argv) {
   return out;
 }
 
-function inside(parent, child) {
+export function canonicalizePath(path) {
+  let cursor = resolve(path);
+  const suffix = [];
+  while (true) {
+    let exists = false;
+    try {
+      lstatSync(cursor);
+      exists = true;
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+    }
+    if (exists) {
+      // realpath resolves every existing symlink component. A dangling
+      // symlink fails closed rather than being treated as a missing folder.
+      return resolve(realpathSync(cursor), ...suffix);
+    }
+    const parent = dirname(cursor);
+    if (parent === cursor) throw new Error('Unable to resolve an existing path ancestor');
+    suffix.unshift(basename(cursor));
+    cursor = parent;
+  }
+}
+
+export function isPathInside(parent, child) {
   const rel = relative(parent, child);
   return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
 }
@@ -83,12 +106,13 @@ function testCommandFromEnv() {
 export async function runAcademy(argv = process.argv.slice(3)) {
   try {
     const args = parseFlags(argv);
-    const workspace = resolve(args.workspace ?? process.cwd());
-    const curriculumPath = resolve(args.curriculum ?? join(process.cwd(), 'training/apprentice-academy/curriculum.json'));
-    const stateDir = resolve(args.stateDir ?? join(homedir(), '.apprentice-academy'));
+    const workspace = canonicalizePath(args.workspace ?? process.cwd());
+    const curriculumPath = canonicalizePath(args.curriculum ?? join(process.cwd(), 'training/apprentice-academy/curriculum.json'));
+    const stateDir = canonicalizePath(args.stateDir ?? join(homedir(), '.apprentice-academy'));
     if (!existsSync(workspace)) throw new Error(`workspace does not exist: ${workspace}`);
     if (!existsSync(curriculumPath)) throw new Error(`curriculum not found: ${curriculumPath}`);
-    if (inside(workspace, stateDir)) throw new Error('state directory must be outside the agent workspace');
+    if (isPathInside(workspace, stateDir)) throw new Error('state directory must be outside the agent workspace');
+    if (isPathInside(workspace, curriculumPath)) throw new Error('curriculum must be outside the agent workspace and read-only');
     const statePath = join(stateDir, 'progress.json');
     const ledgerPath = join(stateDir, 'ledger.sqlite');
     const curriculum = readJson(curriculumPath, null);
