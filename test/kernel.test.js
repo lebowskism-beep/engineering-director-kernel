@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cpSync, mkdtempSync, readFileSync, writeFileSync, appendFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, readFileSync, writeFileSync, appendFileSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -64,6 +64,20 @@ test('rate limit falls back and restarts from checkpoint', async () => {
 test('tools confine paths to workspace', () => {
   const tools = new Tools(mkdtempSync(join(tmpdir(), 'k-')));
   assert.throws(() => tools.readFile('../etc/passwd'), /escapes/);
+});
+
+test('tools reject symlink traversal and directory symlink enumeration', () => {
+  const work = mkdtempSync(join(tmpdir(), 'k-work-'));
+  const outside = mkdtempSync(join(tmpdir(), 'k-outside-'));
+  const secretPath = join(outside, 'secret.txt');
+  writeFileSync(secretPath, 'outside secret');
+  symlinkSync(outside, join(work, 'linked'), 'dir');
+  const tools = new Tools(work);
+
+  assert.throws(() => tools.readFile('linked/secret.txt'), /Symbolic links are not allowed/);
+  assert.throws(() => tools.applyPatch('linked/secret.txt', 'outside secret', 'modified'), /Symbolic links are not allowed/);
+  assert.throws(() => tools.listFiles(), /Symbolic links are not allowed/);
+  assert.equal(readFileSync(secretPath, 'utf8'), 'outside secret');
 });
 
 test('end-to-end: planted defect fixed, tests green, ledger complete', async () => {
