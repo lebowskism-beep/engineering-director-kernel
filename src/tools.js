@@ -1,24 +1,41 @@
 // Allowlisted deterministic tools. Models propose; the kernel disposes.
 // Every path is confined to the workspace root; every command is allowlisted.
-import { readFileSync, writeFileSync, readdirSync, statSync, existsSync, mkdirSync, unlinkSync } from 'node:fs';
-import { resolve, relative, join, dirname } from 'node:path';
+import { readFileSync, writeFileSync, readdirSync, lstatSync, realpathSync, statSync, existsSync, mkdirSync, unlinkSync } from 'node:fs';
+import { resolve, relative, join, dirname, sep } from 'node:path';
 import { execFile } from 'node:child_process';
 import { KernelError } from './kernel.js';
 
+function isAbsolutePath(value) { return value.startsWith('/') || /^[A-Za-z]:[\\\\/]/.test(value); }
+
 export class Tools {
   constructor(root, { maxDiffBytes = 20_000, testCommand = ['npm', ['test']] } = {}) {
-    this.root = resolve(root); this.maxDiffBytes = maxDiffBytes; this.testCommand = testCommand;
+    this.root = realpathSync(resolve(root));
+    if (!statSync(this.root).isDirectory()) throw new KernelError('workspace_root', 'Workspace root must be a directory');
+    this.maxDiffBytes = maxDiffBytes; this.testCommand = testCommand;
     this.changes = new Map(); // path -> before-content (null = file did not exist), first touch wins
   }
   #safe(path) {
     const abs = resolve(this.root, path);
-    if (relative(this.root, abs).startsWith('..')) throw new KernelError('path_escape', `Path escapes workspace: ${path}`);
+    const rel = relative(this.root, abs);
+    if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolutePath(rel))
+      throw new KernelError('path_escape', `Path escapes workspace: ${path}`);
+    let cursor = this.root;
+    for (const segment of rel.split(sep).filter(Boolean)) {
+      cursor = join(cursor, segment);
+      try {
+        if (lstatSync(cursor).isSymbolicLink())
+          throw new KernelError('symlink_path', `Symbolic links are not allowed in workspace paths: ${path}`);
+      } catch (error) {
+        if (error?.code === 'ENOENT') break;
+        throw error;
+      }
+    }
     return abs;
   }
   readFile(path) { return readFileSync(this.#safe(path), 'utf8'); }
   listFiles(dir = '.') {
     const out = [];
-    const walk = (d) => { for (const e of readdirSync(d)) { if (e === 'node_modules' || e === '.git' || e.endsWith('.db')) continue; const p = join(d, e); statSync(p).isDirectory() ? walk(p) : out.push(relative(this.root, p)); } };
+    const walk = (d) => { for (const e of readdirSync(d)) { if (e === 'node_modules' || e === '.git' || e.endsWith('.db')) continue; const p = join(d, e); const info = lstatSync(p); if (info.isSymbolicLink()) throw new KernelError('symlink_path', `Symbolic links are not allowed in workspace paths: ${relative(this.root, p)}`); if (info.isDirectory()) walk(p); else if (info.isFile()) out.push(relative(this.root, p)); } };
     walk(this.#safe(dir)); return out.sort();
   }
   search(pattern) {
